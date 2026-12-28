@@ -41,6 +41,7 @@ pub mod refit;
 pub mod runtime;
 
 pub mod texture_job;
+pub mod wardrobe;
 
 pub mod background;
 
@@ -143,6 +144,21 @@ pub struct Garment {
 }
 
 impl Outfit {
+    /// Keep a resolved item's paint, hidden slots and armour across views.
+    pub fn from_worn(items: &[exa_world::Worn]) -> Self {
+        Self(
+            items
+                .iter()
+                .map(|w| Garment {
+                    model: w.model.clone(),
+                    appearance: w.appearance,
+                    hides: Some(w.hides),
+                    armour: w.armour,
+                })
+                .collect(),
+        )
+    }
+
     /// An outfit of models painted with their default appearances.
     pub fn of_models(models: &[String]) -> Self {
         Self(
@@ -589,7 +605,7 @@ impl ApparelInfo {
 }
 
 /// Every item of the game's object database.
-fn objdb_items(game: &exa_assets::GameData) -> Vec<Item> {
+pub fn objdb_items(game: &exa_assets::GameData) -> Vec<Item> {
     game.pack(PackKind::Resource)
         .and_then(|p| p.get("objdb.rdb"))
         .and_then(|bytes| Database::parse(bytes).ok())
@@ -1252,6 +1268,7 @@ fn spawn_merged_character(
         Option<ApparelInfo>,
     )],
     garment_names: &[String],
+    wardrobe: Option<wardrobe::Wardrobe>,
     node_entities: &HashMap<String, Entity>,
     children: &Query<&Children>,
     meshes_of: &DressMeshes,
@@ -1443,6 +1460,17 @@ fn spawn_merged_character(
         let is_skin = exa_assets::human_skin::is_race_skin(body_entry, &run.material);
         let material = if is_skin {
             skin.clone().unwrap_or_else(|| handle.clone())
+        } else if let Some(style) = wardrobe
+            && let Some(model) = run
+                .group
+                .and_then(|g| g.checked_sub(1))
+                .and_then(|i| garment_names.get(i as usize))
+            && let Some(textile) = loader
+                .materials
+                .get(handle)
+                .and_then(|m| style.textile(model, m))
+        {
+            loader.materials.add(textile)
         } else {
             handle.clone()
         };
@@ -1531,6 +1559,7 @@ pub fn equip_outfits(
                 Option<&refit::Refit>,
                 Option<&refit::DressedWith>,
                 Option<&mut hair::Hair>,
+                Option<&wardrobe::Wardrobe>,
             ),
         ),
         Or<(Without<Dressed>, With<refit::Refit>)>,
@@ -1608,7 +1637,7 @@ pub fn equip_outfits(
         body_model,
         skin_look,
         skin_job,
-        (refit, dressed_with, mut hair),
+        (refit, dressed_with, mut hair, wardrobe),
     ) in bodies
     {
         if started.elapsed() >= budget {
@@ -1684,30 +1713,33 @@ pub fn equip_outfits(
                 "refit {body}: outfit of {} garments ({removed} old parts removed, {shown} body parts shown)",
                 outfit.0.len()
             );
-            // The hair keeps its pieces, goes, or grows again for the new
-            // head coverage.
-            if let Some(hair) = hair.as_mut() {
-                let word = refit::head_word(
-                    garment_models
-                        .iter()
-                        .filter_map(|(_, _, known)| known.as_ref().map(|k| &k.coverage[9])),
+        }
+        // A model-only outfit has no coverage information until its first
+        // dress. Preserve an explicit record's coverage on initial spawn.
+        if do_outfit
+            && let Some(hair) = hair.as_mut()
+            && (refit.is_some() || hair.head_word == 0)
+        {
+            let word = refit::head_word(
+                garment_models
+                    .iter()
+                    .filter_map(|(_, _, known)| known.as_ref().map(|k| &k.coverage[9])),
+            );
+            let cut = refit::hair_refit(hair.style, hair.head_word, word);
+            if word != hair.head_word {
+                info!(
+                    "refit {body}: head coverage {:#x} -> {word:#x}, hair {cut:?}",
+                    hair.head_word
                 );
-                let cut = refit::hair_refit(hair.style, hair.head_word, word);
-                if word != hair.head_word {
-                    info!(
-                        "refit {body}: head coverage {:#x} -> {word:#x}, hair {cut:?}",
-                        hair.head_word
-                    );
-                    hair.head_word = word;
-                }
-                if cut != look::HairCut::Keep {
-                    for root in children.iter_descendants(body) {
-                        if marks.hair.contains(root) {
-                            commands.entity(root).despawn();
-                        }
+                hair.head_word = word;
+            }
+            if cut != look::HairCut::Keep {
+                for root in children.iter_descendants(body) {
+                    if marks.hair.contains(root) {
+                        commands.entity(root).despawn();
                     }
-                    commands.entity(body).remove::<hair::HairAttached>();
                 }
+                commands.entity(body).remove::<hair::HairAttached>();
             }
         }
         // The dressed character's one merged skin mesh, through the
@@ -1727,6 +1759,7 @@ pub fn equip_outfits(
                 &model,
                 &garment_models,
                 &garment_names,
+                wardrobe.copied(),
                 &node_entities,
                 &children,
                 &meshes_of,

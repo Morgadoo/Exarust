@@ -14,6 +14,7 @@ trace-chrome = ["bevy/trace_chrome"]
 trace-tracy = ["bevy/trace_tracy"]
 
 [dependencies]
+exa_human.workspace = true
 bevy.workspace = true
 exa_render.workspace = true
 exa_ai.workspace = true

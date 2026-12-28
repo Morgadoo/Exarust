@@ -8,6 +8,7 @@ members = [
     "crates/exa_physics",
     "crates/exa_anim",
     "crates/exa_character",
+    "crates/exa_human",
     "crates/exa_items",
     "crates/exa_combat",
     "crates/exa_ai",
@@ -75,6 +76,7 @@ exa_render = { path = "crates/exa_render" }
 exa_physics = { path = "crates/exa_physics" }
 exa_anim = { path = "crates/exa_anim" }
 exa_character = { path = "crates/exa_character" }
+exa_human = { path = "crates/exa_human" }
 exa_items = { path = "crates/exa_items" }
 exa_combat = { path = "crates/exa_combat" }
 exa_ai = { path = "crates/exa_ai" }

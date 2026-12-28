@@ -610,6 +610,7 @@ type PendingClothPart<'a> = (
     &'a Mesh3d,
     Option<&'a ClothSource>,
     Option<&'a ClothParameters>,
+    Option<&'a cloth::ClothResponse>,
 );
 
 /// Gives each cloth node its cloth, once its mesh is in place (a skinned
@@ -625,7 +626,7 @@ fn build_cloth_nodes(
     parents: Query<&ChildOf>,
     mut meshes: ResMut<Assets<Mesh>>,
 ) {
-    for (entity, mesh, source, parameters) in &nodes {
+    for (entity, mesh, source, parameters, response) in &nodes {
         let Some(mesh_data) = meshes.get(&mesh.0) else {
             continue;
         };
@@ -699,6 +700,9 @@ fn build_cloth_nodes(
         let mut cloth = cloth;
         if let Some(&ClothParameters(record)) = parameters {
             cloth.record = record;
+        }
+        if let Some(response) = response {
+            cloth.set_response(*response);
         }
         if let Some(&ClothStartSleep(count)) = start {
             cloth.sleep = start_countdown(count);
@@ -1532,6 +1536,52 @@ mod tests {
             app.world_mut().run_schedule(FixedUpdate);
         }
         (app, entity)
+    }
+
+    #[test]
+    fn custom_hair_wakes_on_motion_and_takes_the_breeze_in_world_space() {
+        let (mut app, part) = windy_cloth(0.0, 0);
+        let world = app.world_mut();
+        let turn = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        let start = GlobalTransform::from(Transform::from_rotation(turn));
+        world.entity_mut(part).insert(start);
+        {
+            let mut item = world.get_mut::<ClothInstance>(part).unwrap();
+            item.cloth.record = exa_physics::cloth_record::ClothRecord {
+                gravity_scale: 0.0,
+                ..exa_physics::cloth_record::ClothRecord::HAIR
+            };
+            item.cloth.response = Some(cloth::ClothResponse {
+                stiffness: 0.0,
+                wind: Vec3::X * 6.0,
+            });
+        }
+        world.run_schedule(FixedUpdate);
+        let mut item = world.get_mut::<ClothInstance>(part).unwrap();
+        // The edge solver redistributes the wind impulse between corners.
+        // Only the centre of mass follows the exact free acceleration.
+        let moved = turn
+            * (item
+                .cloth
+                .particles
+                .iter()
+                .zip(&item.start)
+                .map(|(p, start)| p.position - *start)
+                .sum::<Vec3>()
+                / item.start.len() as f32);
+        assert!(
+            moved.abs_diff_eq(Vec3::X * (600.0 / (83.0 * 83.0)), 1e-4),
+            "{moved:?}"
+        );
+        item.cloth.sleep = 0;
+        world.entity_mut(part).insert(GlobalTransform::from(
+            Transform::from_translation(Vec3::X * 0.02).with_rotation(turn),
+        ));
+        world.run_schedule(FixedUpdate);
+        let item = world.get::<ClothInstance>(part).unwrap();
+        assert!(item.cloth.sleep > 0);
+        let lag = turn * (item.cloth.particles[0].position - item.start[0]);
+        assert!(lag.x < -1.0, "{lag:?}");
     }
 
     /// The step's wind hook runs once a simulation step, drawing for every

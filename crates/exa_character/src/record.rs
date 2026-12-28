@@ -250,6 +250,39 @@ impl CharacterData {
         Some(removed)
     }
 
+    /// Equip a garment in a generated or preview record. Overlap is by
+    /// sub-part and layer, so a jacket can coexist with a shirt. Check all
+    /// locks before replacing anything and retain the reference's flags.
+    pub fn wear_garment<'a>(
+        &mut self,
+        reference: ItemRef,
+        find: impl Fn(u32) -> Option<&'a Item>,
+    ) -> bool {
+        let Some(item) = find(reference.id).filter(|i| !i.worn_model.is_empty()) else {
+            return false;
+        };
+        if self.worn.iter().any(|w| w.id == reference.id)
+            || self.equip_conflicts(item, find).is_none()
+        {
+            return false;
+        }
+        self.add_worn(reference);
+        true
+    }
+
+    /// Resolve a requested outfit in order before fitting or weighing it.
+    /// Unknown model names have no equip data and are omitted.
+    pub fn dress_models(&mut self, names: &[String], items: &[Item]) {
+        let find = |id| items.iter().find(|i| i.id == id);
+        for name in names {
+            let Some(item) = exa_formats::objdb::worn_as(items, name) else {
+                warn!("outfit: no wearable item for {name:?}");
+                continue;
+            };
+            self.wear_garment(ItemRef::new(item.id, 0), find);
+        }
+    }
+
     // ---- inventory and hand references -------------------------------
 
     /// Marks up to `count` inventory copies of `id` as equipped.
@@ -938,10 +971,7 @@ fn remove_skipping<T: Copy>(list: &mut Vec<T>, matches: impl Fn(&T) -> bool) -> 
 
 /// Whether two items occupy the same sub-part of any bone (bones 1..20).
 fn overlaps(a: &Item, b: &Item) -> bool {
-    a.occupancy
-        .iter()
-        .zip(&b.occupancy)
-        .any(|(a, b)| a & b != 0)
+    exa_human::overlaps(&a.occupancy, &b.occupancy)
 }
 
 #[cfg(test)]

@@ -14,13 +14,12 @@
 //! two meshes of `hair hula01…05` and `hair husa02`) becomes a simulated
 //! cloth ([`hang_as_cloth`]), its roots with the hair's cloth record. The
 //! cloth is pinned by its faces' flags, follows the head part it hangs from
-//! and never sleeps below that body's countdown. Not done: the record's bit
-//! `0x10000` also swaps the hair textures to the `HarHPC1` set, and the
-//! creation scene's smoothing of the hair.
+//! and never sleeps below that body's countdown. Preview meshes are
+//! subdivided separately so gameplay keeps its original cloth topology.
 
 use bevy::prelude::*;
-use exa_assets::{Game, ModelCache, ModelLoader, PackKind};
-use exa_render::material::linear_rgb;
+use exa_assets::{ColorSpace, Game, ModelCache, ModelLoader, PackKind, TextureKey};
+use exa_render::material::{ExaMaterial, flags2, linear_rgb};
 
 use crate::look::{hair_entry, hair_root_kept, head_covered};
 use exa_anim::BodyPart;
@@ -44,6 +43,92 @@ pub struct Hair {
 /// Marks a body whose hair has been built.
 #[derive(Component)]
 pub struct HairAttached;
+
+/// Only character previews spend the extra geometry on smoothed hair.
+#[derive(Component)]
+pub struct PreviewHair;
+
+/// Attach to a character before building its hair. Rebuilds after a hood
+/// change use the same settings. Other characters keep the scene default.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct HairPhysics(pub exa_human::HairMotion);
+
+/// Optional explicit optical controls for a preview. Independent of save data.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct HairPigment {
+    pub melanin: f32,
+    pub redness: f32,
+    pub white: f32,
+}
+
+impl HairPigment {
+    pub fn coefficients(self) -> Vec4 {
+        absorption(self.melanin, self.redness).extend(self.white.clamp(0.0, 1.0))
+    }
+}
+
+/// Blender Principled Hair pigment convention, RGB absorption per diameter.
+/// Redness partitions the pigment rather than adding a red surface tint.
+pub fn absorption(melanin: f32, redness: f32) -> Vec3 {
+    let concentration = -(1.0 - melanin.clamp(0.0, 1.0)).max(0.0001).ln();
+    Vec3::new(0.506, 0.841, 1.653).lerp(Vec3::new(0.343, 0.733, 1.924), redness.clamp(0.0, 1.0))
+        * concentration
+}
+
+/// Artistic mapping of the existing picker to pigment. Preserve every byte
+/// in the profile. White fibres become significant for bright, grey picks.
+pub fn pigments([h, s, v]: [u8; 3], feral: f32) -> Vec4 {
+    let brightness = f32::from(s) / 255.0;
+    let grey = f32::from(v) / 255.0;
+    let red = (1.0 - (f32::from(h) - 170.0).abs() / 85.0).max(0.0);
+    let redness = (red * red + 0.09) * (1.0 - grey);
+    let amount = 0.963 - 0.92 * brightness.powf(0.60) + 0.032 * grey * (1.0 - brightness);
+    let white = grey.powi(3) * (brightness * 2.0).min(1.0);
+    let fade = feral.clamp(0.0, 1.0);
+    let amount = amount + 0.12 * red * red * (1.0 - amount);
+    absorption(amount * (1.0 - 0.6 * fade), redness).extend(white + (1.0 - white) * fade * 0.25)
+}
+
+/// Share the same optical parameters and coverage in both views.
+pub fn tint_hair(m: &mut ExaMaterial, colour: [u8; 3], feral: f32, wavy: bool) {
+    let shading = hair_shading(colour, feral, wavy);
+    m.params.diffuse = linear_rgb(shading.diffuse).extend(m.params.diffuse.w * shading.opacity);
+    m.params.specular = linear_rgb(shading.specular).extend(shading.gloss);
+    m.params.flags2 |= flags2::PIGMENT_HAIR;
+    m.params.subsurface = pigments(colour, feral);
+}
+
+/// Keep the style's original set together if the alternative is incomplete.
+/// Cache hits borrow a handle without acquiring another texture record on
+/// every colour edit. Match the source sampler and data flags per slot.
+pub fn alternate_maps(loader: &mut ModelLoader) -> Option<[Handle<Image>; 3]> {
+    let standard = crate::look::hair_textures(false);
+    let alternate = crate::look::hair_textures(true);
+    let mut slot = |i: usize, space| {
+        let cached = |name| TextureKey::new(name, space);
+        if let Some(image) = loader
+            .cache
+            .textures
+            .get(&cached(alternate[i]))
+            .and_then(|r| r.image.clone())
+        {
+            return Some(image);
+        }
+        let flags = loader
+            .cache
+            .textures
+            .get(&cached(standard[i]))
+            .map_or_else(exa_assets::texture::default_flags, |r| r.flags);
+        loader
+            .texture_with_flags(alternate[i], space, flags)
+            .map(|t| t.0)
+    };
+    Some([
+        slot(0, ColorSpace::Srgb)?,
+        slot(1, ColorSpace::Linear)?,
+        slot(2, ColorSpace::Linear)?,
+    ])
+}
 
 /// Marks the root a body's hair style hangs from under its head, which a
 /// refit removes when the head coverage changes the pieces it shows.
@@ -72,7 +157,16 @@ pub fn attach_hair(
     mut materials: ResMut<Assets<exa_render::material::ExaMaterial>>,
     mut images: ResMut<Assets<Image>>,
     support: Option<Res<bevy::image::CompressedImageFormatSupport>>,
-    bodies: Query<(Entity, &Hair), Without<HairAttached>>,
+    bodies: Query<
+        (
+            Entity,
+            &Hair,
+            Has<PreviewHair>,
+            Option<&HairPigment>,
+            Option<&HairPhysics>,
+        ),
+        Without<HairAttached>,
+    >,
     children: Query<&Children>,
     parts: Query<&BodyPart>,
     hair_cloth: Option<Res<HairCloth>>,
@@ -109,7 +203,9 @@ pub fn attach_hair(
     // under [`crate::DressAtOnce`].
     let mut bodies: Vec<_> = bodies.iter().collect();
     bodies.sort_unstable_by_key(|b| b.0.index_u32());
-    for (body, hair) in bodies {
+    for (body, hair, preview, pigment, settings) in bodies {
+        let motion = settings.and_then(|m| m.0.validate().ok());
+        let simulate = motion.map_or(cloth_on, |m| m.enabled);
         if at_once.is_none() && started.elapsed() >= HAIR_BUDGET {
             break;
         }
@@ -125,11 +221,19 @@ pub fn attach_hair(
             commands.entity(body).insert(HairAttached);
             continue;
         };
-        let Some(model) = loader.model(PackKind::CharExt, entry) else {
+        let model = if preview {
+            loader.smoothed_model(PackKind::CharExt, entry)
+        } else {
+            loader.model(PackKind::CharExt, entry)
+        };
+        let Some(model) = model else {
             commands.entity(body).insert(HairAttached);
             continue;
         };
-        let shading = hair_shading(hair.colour, hair.feral, hair.light_variant);
+        let maps = hair
+            .light_variant
+            .then(|| alternate_maps(&mut loader))
+            .flatten();
         let root = commands
             .spawn((
                 Transform::IDENTITY,
@@ -165,13 +269,19 @@ pub fn attach_hair(
                 // The hair material takes the record's colour; a type-3
                 // material is linearised like the loader's own.
                 let tinted = match loader.materials.get(material).cloned() {
-                    Some(mut m) => {
-                        m.params.diffuse = linear_rgb(shading.diffuse)
-                            .extend(m.params.diffuse.w * shading.opacity);
-                        m.params.specular = linear_rgb(shading.specular).extend(shading.gloss);
+                    Some(mut m) if exa_assets::hair::hair_material_part(m.params.diffuse.w) => {
+                        if let Some([colour, normal, gloss]) = &maps {
+                            m.diffuse_map = Some(colour.clone());
+                            m.normal_map = Some(normal.clone());
+                            m.gloss_map = Some(gloss.clone());
+                        }
+                        tint_hair(&mut m, hair.colour, hair.feral, hair.light_variant);
+                        if let Some(pigment) = pigment {
+                            m.params.subsurface = pigment.coefficients();
+                        }
                         loader.materials.add(m)
                     }
-                    None => material.clone(),
+                    _ => material.clone(),
                 };
                 let part = commands.spawn((MeshMaterial3d(tinted), ChildOf(e))).id();
                 match node.skin_bone {
@@ -181,7 +291,7 @@ pub fn attach_hair(
                     }),
                     None => commands.entity(part).insert(Mesh3d(mesh.clone())),
                 };
-                if node.cloth && cloth_on {
+                if node.cloth && simulate {
                     hang_as_cloth(
                         &mut commands,
                         part,
@@ -189,6 +299,22 @@ pub fn attach_hair(
                         node.cloth_mesh.as_ref(),
                         part_index,
                     );
+                    if let Some(m) = motion {
+                        let record = exa_physics::cloth_record::ClothRecord {
+                            mean_drag: m.drag,
+                            retention_per_second: 1.0 - m.damping,
+                            gravity_scale: m.gravity,
+                            passes: i32::from(m.passes),
+                            ..exa_physics::cloth_record::ClothRecord::HAIR
+                        };
+                        commands.entity(part).insert((
+                            exa_world::cloth::ClothParameters(record),
+                            exa_physics::cloth::ClothResponse {
+                                stiffness: m.stiffness,
+                                wind: Vec3::from(m.wind),
+                            },
+                        ));
+                    }
                 }
             }
         }
@@ -253,6 +379,227 @@ pub fn hang_as_cloth(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn motion_overrides_drive_only_the_selected_characters_free_tips() {
+        use exa_human::HairMotion;
+        use exa_world::cloth::ClothInstance;
+        let Some(dir) = std::env::var_os("EXANIMA_DIR") else {
+            return;
+        };
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<ExaMaterial>>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<ModelCache>()
+            .insert_resource(Game(std::sync::Arc::new(
+                exa_assets::GameData::open(dir).unwrap(),
+            )))
+            .add_plugins(exa_world::cloth::ClothPlugin)
+            .insert_resource(HairCloth(false))
+            .add_systems(Update, attach_hair);
+        let mut heads = Vec::new();
+        for (enabled, stiffness) in [(true, 0.0), (true, 0.9), (false, 0.0)] {
+            let body = app
+                .world_mut()
+                .spawn((
+                    Hair {
+                        style: 2,
+                        colour: [40, 80, 40],
+                        feral: 0.0,
+                        light_variant: false,
+                        head_word: 0,
+                    },
+                    HairPhysics(HairMotion {
+                        enabled,
+                        stiffness,
+                        wind: [6., 0., 0.],
+                        gravity: 0.,
+                        damping: 0.8,
+                        drag: 0.15,
+                        passes: 4,
+                    }),
+                    PreviewHair,
+                ))
+                .id();
+            heads.push(
+                app.world_mut()
+                    .spawn((
+                        BodyPart {
+                            bone: HEAD,
+                            rest: Transform::IDENTITY,
+                        },
+                        ChildOf(body),
+                    ))
+                    .id(),
+            );
+        }
+        for _ in 0..5 {
+            app.world_mut().run_schedule(Update);
+        }
+        let world = app.world_mut();
+        let mut children = world.query::<&Children>();
+        let mut cloths = world.query::<&ClothInstance>();
+        let mut peak = [0.0_f32; 2];
+        for (i, head) in heads.into_iter().enumerate() {
+            let parts: Vec<_> = children.query(world).iter_descendants(head).collect();
+            assert!(!parts.is_empty());
+            let instances: Vec<_> = parts
+                .iter()
+                .filter_map(|&e| cloths.get(world, e).ok())
+                .collect();
+            if i == 2 {
+                assert!(instances.is_empty());
+                continue;
+            }
+            assert!(!instances.is_empty());
+            for instance in instances {
+                let mut cloth = instance.cloth.clone();
+                assert_eq!(cloth.record.passes, 4);
+                assert_eq!(cloth.record.mean_drag, 0.15);
+                assert_eq!(cloth.record.gravity_scale, 0.);
+                assert_eq!(cloth.response.unwrap().wind, Vec3::X * 6.0);
+                assert!(cloth.pins.iter().any(|p| p.weight == 1.0));
+                assert!(
+                    cloth
+                        .pins
+                        .iter()
+                        .any(|p| p.weight < 1.0 && cloth.distances[p.index] > 0.0)
+                );
+                for tick in 0..83 {
+                    if tick == 16 {
+                        cloth.response.as_mut().unwrap().wind = Vec3::ZERO;
+                    }
+                    exa_physics::cloth::step(&mut cloth, exa_physics::cloth::gravity_cm(1.0));
+                    for pin in &cloth.pins {
+                        if pin.weight == 1.0 {
+                            assert_eq!(cloth.particles[pin.index].position, pin.rest);
+                        }
+                    }
+                    for (particle, rest) in cloth.particles.iter().zip(&cloth.rest) {
+                        assert!(particle.position.is_finite());
+                        peak[i] = peak[i].max(particle.position.distance(*rest));
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "style 2, 16 ticks of wind, peak displacement (cm): loose {}, stiff {}",
+            peak[0], peak[1]
+        );
+        assert!(peak[0] > peak[1] && peak[1] > 0.0);
+    }
+
+    #[test]
+    fn pigment_absorption_is_finite_and_preserves_coverage() {
+        assert_eq!(absorption(0.0, 0.5), Vec3::ZERO);
+        assert!(absorption(1.0, 1.0).is_finite());
+        let brown = absorption(1.0 - (-1.0_f32).exp(), 0.0);
+        assert!(brown.abs_diff_eq(Vec3::new(0.506, 0.841, 1.653), 1e-5));
+        let red = absorption(1.0 - (-1.0_f32).exp(), 1.0);
+        assert!(red.x < brown.x && red.z > brown.z);
+        let mut previous = Vec3::ZERO;
+        for value in [0, 4, 8, 12, 16, 24, 31, 32, 90, 160, 255] {
+            let mut m = ExaMaterial::default();
+            m.params.diffuse.w = 0.75;
+            tint_hair(&mut m, [30, value, 100], 0.0, false);
+            assert_eq!(m.params.diffuse.w, 0.75);
+            assert_ne!(m.params.flags2 & flags2::PIGMENT_HAIR, 0);
+            let transmittance = (-m.params.subsurface.truncate()).exp();
+            assert!(transmittance.cmpgt(previous).all());
+            previous = transmittance;
+        }
+    }
+
+    #[test]
+    fn preview_styles_keep_separate_geometry_and_valid_cloth() {
+        let Some(dir) = std::env::var_os("EXANIMA_DIR") else {
+            return;
+        };
+        let game = exa_assets::GameData::open(&dir).unwrap();
+        let mut loader = ModelLoader {
+            game: &game,
+            cache: &mut ModelCache::default(),
+            meshes: &mut Assets::default(),
+            materials: &mut Assets::default(),
+            images: &mut Assets::default(),
+            bc_supported: true,
+        };
+        let styles = game.pack(PackKind::CharExt).unwrap().entries();
+        let mut count = 0;
+        for entry in styles.iter().filter(|e| e.name.starts_with("hair ")) {
+            let name = &entry.name;
+            let base = loader.model(PackKind::CharExt, name).unwrap();
+            let smooth = loader.smoothed_model(PackKind::CharExt, name).unwrap();
+            assert!(!std::sync::Arc::ptr_eq(&base, &smooth));
+            assert!(std::sync::Arc::ptr_eq(
+                &base,
+                &loader.model(PackKind::CharExt, name).unwrap()
+            ));
+            let triangles = |model: &exa_assets::Model| {
+                model
+                    .nodes
+                    .iter()
+                    .flat_map(|n| &n.parts)
+                    .map(|(m, _)| loader.meshes.get(m).unwrap().indices().unwrap().len() / 3)
+                    .sum::<usize>()
+            };
+            assert!(triangles(&base) > 0);
+            assert_eq!(triangles(&smooth), triangles(&base) * 4, "{name}");
+            for (original, node) in base
+                .nodes
+                .iter()
+                .zip(&smooth.nodes)
+                .filter(|(_, n)| n.cloth)
+            {
+                let mesh = node.cloth_mesh.as_ref().unwrap();
+                let source = original.cloth_mesh.as_ref().unwrap();
+                let original_pins = exa_physics::cloth::face_flag_pins(
+                    source.elements,
+                    &source.faces,
+                    &source.face_flags,
+                );
+                assert_eq!(mesh.faces.len(), mesh.face_flags.len());
+                let pins = exa_physics::cloth::face_flag_pins(
+                    mesh.elements,
+                    &mesh.faces,
+                    &mesh.face_flags,
+                );
+                // A short cap can be entirely pinned. Subdivision must
+                // preserve that distinction as well as a loose strand.
+                assert_eq!(pins.is_empty(), original_pins.is_empty(), "{name}");
+                assert_eq!(
+                    pins.len() == mesh.elements,
+                    original_pins.len() == source.elements,
+                    "{name}"
+                );
+                for (i, (handle, _)) in node.parts.iter().enumerate() {
+                    assert_eq!(
+                        loader.meshes.get(handle).unwrap().count_vertices(),
+                        mesh.part_elements[i].len()
+                    );
+                    assert!(
+                        mesh.part_elements[i]
+                            .iter()
+                            .all(|&p| (p as usize) < mesh.elements)
+                    );
+                }
+            }
+            count += 1;
+        }
+        assert_eq!(count, 12);
+        let maps = alternate_maps(&mut loader).expect("wavy hair maps");
+        assert_eq!(maps, alternate_maps(&mut loader).unwrap());
+        for (i, name) in crate::look::hair_textures(false).iter().enumerate() {
+            let space = if i == 0 {
+                ColorSpace::Srgb
+            } else {
+                ColorSpace::Linear
+            };
+            assert_ne!(maps[i], loader.texture(name, space).unwrap().0);
+        }
+    }
 
     /// A style's model hangs under the head part, with the head's bone.
     #[test]

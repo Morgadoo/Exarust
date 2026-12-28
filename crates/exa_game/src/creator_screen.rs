@@ -44,8 +44,8 @@
 //! when the design height is under 768; the picker markers are a small
 //! square; the image buttons' icons are the creator sheet's cells, the
 //! mirrored style flipping them; the hair list shows each style's entry
-//! name where the original renders an icon; the equipment page's kit lists
-//! and skills panel are drawn as empty panels; the arena career, versus
+//! name where the original renders an icon; the equipment page offers a
+//! limited wardrobe, with weapons and skills still empty; the arena career, versus
 //! lobby and recruit commits and the voice previews are not wired.
 
 use bevy::input::keyboard::{Key, KeyboardInput};
@@ -313,6 +313,43 @@ pub enum Target {
     Tone,
     HairColour,
     HairList(usize),
+    Apparel(usize),
+}
+
+/// A small, editable wardrobe for the free creator. These are Exarust
+/// choices; the named backgrounds keep their own equipment.
+const WARDROBE: &[(&str, &str)] = &[
+    ("Shirt", "shirt_b"),
+    ("Long shirt", "shirty_a"),
+    ("Tunic", "tunicls_a"),
+    ("Doublet", "doublet_a"),
+    ("Leather jacket", "leathjac_a"),
+    ("Waistcoat", "waistcoat_a"),
+    ("Trousers", "trouser_a"),
+    ("Hose", "hose_a"),
+    ("Padded trousers", "trouserqtd_a"),
+    ("Belt", "belt_a"),
+    ("Boots", "boots_b"),
+    ("Sandals", "sandals_b"),
+];
+
+#[derive(Clone, Debug, Default)]
+struct Wardrobe {
+    items: Vec<exa_formats::objdb::Item>,
+    choices: Vec<(&'static str, u32)>,
+}
+
+impl Wardrobe {
+    fn new(items: Vec<exa_formats::objdb::Item>) -> Self {
+        let choices = WARDROBE
+            .iter()
+            .filter_map(|&(label, model)| {
+                let item = exa_formats::objdb::worn_as(&items, model)?;
+                Some((label, item.id))
+            })
+            .collect();
+        Self { items, choices }
+    }
 }
 
 /// The creation form's state.
@@ -335,6 +372,7 @@ pub struct Creator {
     pub hair_colour: HairColPicker,
     /// The hair styles the list offers (the `CharExt` hair entries).
     pub hair_styles: Vec<String>,
+    wardrobe: std::sync::Arc<Wardrobe>,
     /// The voice selection (0-based) and its preview clock.
     pub voice: i32,
     pub voice_clock: i32,
@@ -431,6 +469,7 @@ impl Creator {
             tone: TonePicker::new(),
             hair_colour: HairColPicker::new(HAIR_PICKER_AT),
             hair_styles,
+            wardrobe: Default::default(),
             voice: 0,
             voice_clock: 0,
             held: None,
@@ -601,15 +640,47 @@ impl Creator {
             4,
         );
         let [x, y, w, h] = list.rect;
+        // The text list has no icon grid or scrollbar. Fit bald plus all
+        // styles, using the same row height for hit testing and painting.
+        let rect = self.field(self.hair_rect(), (x, y), (w, h));
+        let rows = self.hair_styles.len() as i32 + 1;
         (
-            self.field(self.hair_rect(), (x, y), (w, h)),
-            px(list.step, self.unit),
+            rect,
+            px(list.step, self.unit).min(rect.height() / rows).max(1),
         )
     }
 
     /// The editors show on the appearance page.
     pub fn editors_shown(&self) -> bool {
         self.page == CreationScreenPage::Appearance
+    }
+
+    fn apparel_row(&self, index: usize) -> GuiRect {
+        let p = create::apparel_panel_place(!self.compact);
+        GuiRect::new(
+            px(p.x + 8, self.unit),
+            px(p.y + 44 + 36 * index as i32, self.unit),
+            px(p.w - 16, self.unit),
+            px(32, self.unit),
+        )
+    }
+
+    fn toggle_apparel(&mut self, index: usize) {
+        let Some(&(_, id)) = self.wardrobe.choices.get(index) else {
+            return;
+        };
+        let find = |id| self.wardrobe.items.iter().find(|item| item.id == id);
+        let mut data =
+            exa_character::record::CharacterData::of_record(std::mem::take(&mut self.record));
+        let changed = data.remove_worn(id)
+            || data.wear_garment(exa_formats::characters::ItemRef::new(id, 0), find);
+        if changed {
+            data.ensure_underwear(find);
+        }
+        self.record = data.into_record();
+        if changed {
+            self.changed();
+        }
     }
 
     /// Puts the record into the controls (the edit page's update).
@@ -782,6 +853,12 @@ impl Creator {
                 }
             }
         }
+        if !self.editors_shown()
+            && let Some(i) =
+                (0..self.wardrobe.choices.len()).find(|&i| self.apparel_row(i).contains(x, y))
+        {
+            return Some(Target::Apparel(i));
+        }
         let parts: &[Part] = if self.editors_shown() {
             &[Part::Base, Part::Hair, Part::Main]
         } else {
@@ -848,7 +925,7 @@ impl Creator {
                     self.pick(held, x, y);
                     Vec::new()
                 }
-                Target::HairList(_) => Vec::new(),
+                Target::HairList(_) | Target::Apparel(_) => Vec::new(),
             };
         }
         if hit != self.hovered {
@@ -925,6 +1002,10 @@ impl Creator {
                 if create::hair_style_changed(&mut self.record.hair_style, row as i32 + 1) {
                     self.changed();
                 }
+                Vec::new()
+            }
+            Target::Apparel(index) => {
+                self.toggle_apparel(index);
                 Vec::new()
             }
         }
@@ -1103,7 +1184,12 @@ impl Creator {
                     out.push(CreatorAction::PlayVoice(self.voice));
                 }
                 (Part::Hair, hair::STRAIGHT | hair::WAVY) => {
-                    let wavy = i == hair::WAVY && self.hair[i].state & state::ON != 0;
+                    // Radio dispatch can report both the new selection and
+                    // the released button. Only the selected radio writes.
+                    if self.hair[i].state & state::ON == 0 {
+                        continue;
+                    }
+                    let wavy = i == hair::WAVY;
                     let word =
                         create::set_hair_visible(self.record.profession() as i32, wavy) as u32;
                     self.record.set_profession(word);
@@ -1733,13 +1819,21 @@ pub(crate) fn open_screens(
             entry.screen_mode, entry.game_mode, entry.background
         );
         screen.class_select = None;
-        screen.creator = Some(Creator::open(
-            entry,
-            record,
-            size,
-            unit,
-            hair_styles(game.as_deref()),
-        ));
+        let mut creator = Creator::open(entry, record, size, unit, hair_styles(game.as_deref()));
+        if creator.record.race == exa_character::HUMAN
+            && create::apparel_kit_table(
+                entry.game_mode,
+                entry.screen_mode,
+                entry.background,
+                false,
+            )
+            .is_some()
+            && let Some(game) = game.as_deref()
+        {
+            creator.wardrobe =
+                std::sync::Arc::new(Wardrobe::new(exa_character::objdb_items(&game.0)));
+        }
+        screen.creator = Some(creator);
         if let Some(flow) = flow.as_mut() {
             // The show leaves the creator's session state and copies the
             // game mode into the creator's.
@@ -2244,7 +2338,7 @@ pub fn paint_creator(creator: &Creator, textures: &GuiTextures) -> Painted {
     if creator.editors_shown() {
         paint_editors(creator, &palette, &text, textures, &mut painted);
     } else {
-        paint_equipment(creator, &palette, &mut painted);
+        paint_equipment(creator, &palette, &text, &mut painted);
     }
     if let Some(warning) = creator.warning {
         paint_warning(creator, warning, &palette, &font, size, &mut painted);
@@ -2372,11 +2466,11 @@ fn paint_editors(
         gui_paint::pane_words(0x80),
     ));
     let clip = Some([list.left, list.top, list.width(), list.height()]);
-    let rows = std::iter::once("-".to_string()).chain(
+    let rows = std::iter::once("Bald").chain(
         creator
             .hair_styles
             .iter()
-            .map(|name| name.trim_start_matches("hair ").to_string()),
+            .map(|name| name.trim_start_matches("hair ")),
     );
     for (row, name) in rows.enumerate() {
         let top = list.top + row as i32 * step;
@@ -2410,9 +2504,13 @@ fn paint_editors(
     }
 }
 
-/// The equipment page's panels for the mode, empty [guess: the kit lists
-/// and the skills panel are not drawn yet].
-fn paint_equipment(creator: &Creator, palette: &SkinPalette, painted: &mut Painted) {
+/// The apparel list shares hit rectangles with the equipment page.
+fn paint_equipment(
+    creator: &Creator,
+    palette: &SkinPalette,
+    text: &crate::settings_form::Text,
+    painted: &mut Painted,
+) {
     let unit = creator.unit;
     let d = creator.design();
     let tall = !creator.compact;
@@ -2437,6 +2535,49 @@ fn paint_equipment(creator: &Creator, palette: &SkinPalette, painted: &mut Paint
             palette,
             gui_paint::pane_words(0x80),
         ));
+    }
+    if !panels.apparel || creator.wardrobe.choices.is_empty() {
+        return;
+    }
+    let first = creator.apparel_row(0);
+    if let Some(title) = text_layer(
+        text.font,
+        text.size,
+        b"APPAREL",
+        (first.left + unit, first.top - 8 * unit),
+        palette.text[6],
+    ) {
+        painted.push(title);
+    }
+    for (i, &(label, id)) in creator.wardrobe.choices.iter().enumerate() {
+        let rect = creator.apparel_row(i);
+        let worn = creator.record.worn.iter().any(|w| w.id == id);
+        let hover = creator.hovered == Some(Target::Apparel(i));
+        if worn || hover {
+            painted.push(rect_layer(
+                &[(
+                    rect.left as f32,
+                    rect.top as f32,
+                    rect.width() as f32,
+                    rect.height() as f32,
+                )],
+                palette.highlight[if worn { 3 } else { 1 }],
+            ));
+        }
+        let line = format!("{} {label}", if worn { "-" } else { "+" });
+        if let Some(mut layer) = text_layer(
+            text.font,
+            text.size,
+            line.as_bytes(),
+            (
+                rect.left + unit,
+                rect.top + (rect.height() - text.font.line_height) / 2,
+            ),
+            palette.text[6],
+        ) {
+            layer.clip = Some([rect.left, rect.top, rect.width(), rect.height()]);
+            painted.push(layer);
+        }
     }
 }
 
@@ -2719,6 +2860,84 @@ mod tests {
         c.tick();
         assert!(c.take_regeneration());
         assert!(!c.take_regeneration());
+    }
+
+    #[test]
+    fn wardrobe_clicks_replace_conflicts_and_survive_appearance_edits() {
+        let Some(dir) = std::env::var_os("EXANIMA_DIR") else {
+            return;
+        };
+        let game = exa_assets::GameData::open(dir).unwrap();
+        let mut c = creator();
+        c.wardrobe = std::sync::Arc::new(Wardrobe::new(exa_character::objdb_items(&game)));
+        c.name.text = b"A".to_vec();
+        c.advance();
+        let choose = |c: &mut Creator, label| {
+            let i = c
+                .wardrobe
+                .choices
+                .iter()
+                .position(|&(name, _)| name == label)
+                .unwrap();
+            let row = c.apparel_row(i);
+            click(c, (row.left + 8, row.top + 8));
+            c.wardrobe.choices[i].1
+        };
+        let shirt = choose(&mut c, "Shirt");
+        let trousers = choose(&mut c, "Trousers");
+        assert!(c.record.worn.iter().any(|w| w.id == shirt));
+        assert!(c.record.worn.iter().any(|w| w.id == trousers));
+        assert!(
+            !c.record
+                .worn
+                .iter()
+                .any(|w| w.index() == exa_formats::characters::UNDERWEAR_ITEM)
+        );
+        let hose = choose(&mut c, "Hose");
+        assert!(c.record.worn.iter().any(|w| w.id == hose));
+        assert!(!c.record.worn.iter().any(|w| w.id == trousers));
+        let worn = c.record.worn.clone();
+        c.back();
+        let at = control_centre(&c, Part::Base, base::FEMALE);
+        click(&mut c, at);
+        let (list, step) = c.hair_list_rect();
+        click(&mut c, (list.left + 6, list.top + step + 2));
+        let record = c.committed_record();
+        assert!(record.female);
+        assert_eq!(record.hair_style, 1);
+        assert_eq!(record.worn, worn);
+        c.advance();
+        choose(&mut c, "Hose");
+        assert!(
+            c.record
+                .worn
+                .iter()
+                .any(|w| w.index() == exa_formats::characters::UNDERWEAR_ITEM)
+        );
+    }
+
+    #[test]
+    fn every_hair_row_can_be_selected_at_both_layout_sizes() {
+        for size in [(1024, 768), (1024, 720)] {
+            let mut c = Creator::open(
+                CreatorEntry::story(0),
+                CharacterRecord::reset(),
+                size,
+                4,
+                (1..=12).map(|i| format!("hair {i}")).collect(),
+            );
+            let (list, step) = c.hair_list_rect();
+            assert!(step * 13 <= list.height());
+            for i in (0..=12).rev() {
+                click(&mut c, (list.left + 5, list.top + i * step + step / 2));
+                assert_eq!(c.record.hair_style, i as u32);
+            }
+            for (id, wavy) in [(hair::WAVY, true), (hair::STRAIGHT, false)] {
+                let at = control_centre(&c, Part::Hair, id);
+                click(&mut c, at);
+                assert_eq!(c.record.profession_rest & 0x1_0000 != 0, wavy);
+            }
+        }
     }
 
     #[test]

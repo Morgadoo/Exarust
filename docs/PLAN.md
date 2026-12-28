@@ -319,6 +319,33 @@ holed terrain blocks (story levels; no arena level has holes) now use the origin
 
 ### Phase 3 — Bodies: skeleton, physics, control (started)
 
+`portable-human-catalogue` (M3): [portable profiles](../crates/exa_human/README.md),
+seeded adult variations, face controls and clothing conflicts. The host
+supplies the rig, meshes, palettes and wardrobe. The [viewer](DEBUGGING.md#human-catalogue)
+loads profiles into an animated character or paired front and side views.
+The local catalogue samples adult age, physique, skin, hair and face.
+It also shows the untextured garment fitting surface and dark hair presets.
+Character hair uses a real-time [pigment model](RENDERING.md) with direct
+controls for melanin, redness and the proportion of white fibres.
+Optional [hair motion controls](DEBUGGING.md#hair-motion) tune the existing
+83 Hz cloth solver per character. The host can set shape recovery, wind,
+damping, drag, gravity and constraint passes while retaining the style's pins.
+
+`generate-human-variants` (M3): seed-driven head shape with six explicit
+controls, a sparse view of the existing physical skeleton, and three
+everyday wardrobe recipes with an optional woven fabric material.
+The face controls and wardrobe presets are viewer options; the save
+format and the installed clothing cuts remain unchanged.
+
+`fit-human-appearance` (M3): [named appearance controls](DEBUGGING.md#physique)
+and a seeded human preview. The two human builds share a skeleton and one
+base mesh; the female morph and skin set select the female variant. The
+creator resolves worn items on rebuild, shows all hair rows and offers a
+limited clothing selection. The viewer and player resolve clothing conflicts
+before fitting. Corrected the units of small-face normal weights and the
+normal rotation when merging body parts. Remaining: confirm picker labels,
+starting kits and seam lighting against visual references.
+
 Done (change `add-apparel-painting`): object database items and the
 apparel painter (palette, cloth/leather/suede/velvet/mail/plate/painted
 finishes); dressed characters show their colours

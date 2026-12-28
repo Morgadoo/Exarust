@@ -6,6 +6,7 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
+exa_human.workspace = true
 bevy.workspace = true
 exa_render.workspace = true
 exa_anim.workspace = true

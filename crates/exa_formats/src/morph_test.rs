@@ -549,6 +549,53 @@ fn shipped_morph_sets() {
 }
 
 #[test]
+fn human_face_normals_survive_small_triangles() {
+    let Some(game) = game() else { return };
+    let pack = game.pack(exa_rpk::PackKind::Resource).unwrap();
+    let base = Scene::parse(pack.get("humanbase.rfc").unwrap()).unwrap();
+    let body =
+        MorphBody::of_scene(&Scene::parse(pack.get("humanmorph.rfc").unwrap()).unwrap()).unwrap();
+    let frames = model_frames(&base);
+    let index = base
+        .nodes
+        .iter()
+        .position(|node| node.name == "10Head")
+        .unwrap();
+    let NodeBody::Mesh(head) = &base.nodes[index].body else {
+        panic!("missing head mesh")
+    };
+    let part = body.transfer(head, &frames[index]);
+    let mut broken = 0;
+    for female in [false, true] {
+        for build in [[0.5, 1.0], [0.3, 0.2], [1.0, 0.0]] {
+            let p = Physique {
+                female,
+                build,
+                ..Physique::NEUTRAL
+            };
+            let mut mesh = head.clone();
+            let (_, points) = part.apply(
+                frames[index][3],
+                &element_positions(head),
+                &p.weights(TARGETS),
+            );
+            morph_mesh(&mut mesh, &points);
+            let up = mesh
+                .normals
+                .iter()
+                .filter(|n| **n == [0.0, 1.0, 0.0])
+                .count();
+            eprintln!(
+                "{p:?}: {up} of {} head normals exactly +Y",
+                mesh.normals.len()
+            );
+            broken += up;
+        }
+    }
+    assert_eq!(broken, 0);
+}
+
+#[test]
 fn shipped_parts_take_the_morphs() {
     let Some(game) = game() else {
         return;

@@ -293,6 +293,12 @@ pub mod flags2 {
     /// low field ([`crate::refraction::field_of`]). Only the binding reads
     /// it; the shader does not.
     pub const FRAME_HIGH: u32 = 4096;
+    /// Generated human skin, distinct from wax, gems and other SSS records.
+    pub const HUMAN_SKIN: u32 = 8192;
+    /// Exarust's optional matte weave on everyday clothes.
+    pub const WOVEN: u32 = 16384;
+    /// Hair absorption per diameter and white fibre fraction in subsurface.
+    pub const PIGMENT_HAIR: u32 = 65536;
 }
 
 /// The original's dirt modes 1 and 2, which only its PBR program
@@ -534,6 +540,7 @@ pub struct ExaParams {
     /// scatters under the surface (linear rgb; the rest is plain diffuse),
     /// and the blur (w): the mip level of the normal map the scattered light
     /// reads, which also widens how far the light wraps past the terminator.
+    /// With [`flags2::PIGMENT_HAIR`]: RGB absorption and white fibre fraction.
     pub subsurface: Vec4,
     /// The opacity fall-off: alpha += 2^((x − N·V)·y)·z, with x = 1 and
     /// y < 0 when it fades toward the silhouette, x = 0 and y > 0 when

@@ -333,6 +333,10 @@ fn cached_shadow(slot: u32, reach: f32, id: u32, p: vec3<f32>, nrm: vec3<f32>, t
     return lit / f32(t.count);
 }
 
+fn has_cached_shadow(id: u32) -> bool {
+    return exa_lights[1u + light_id(id)].z > 0u;
+}
+
 // The shadow of clustered light `id` on a receiver with mesh tag `tag`: the
 // cached cube of its static casters times Bevy's cube of its skinned ones.
 fn light_shadow(id: u32, p: vec3<f32>, nrm: vec3<f32>, t: Taps, tag: u32, receiver: bool) -> f32 {

@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="pt-PT">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Exarust · Catálogo de personagens</title>
+<style>
+:root{color-scheme:dark;--ink:#f4efe4;--sea:#8de1c6;--rule:#3b474f;--sub:#afbec7}
+*{box-sizing:border-box}
+body{margin:auto;padding:0 4vw 6rem;max-width:1850px;background:#141b21;color:var(--ink);font:16px/1.5 'Noto Sans',sans-serif}
+header{display:flex;gap:2rem;align-items:end;justify-content:space-between;margin:3rem 0 1.6rem;flex-wrap:wrap}
+h1{font:normal clamp(38px,5vw,76px)/1.07 'Noto Serif',Georgia,serif;letter-spacing:-.05em;margin:.4rem 0}
+h2{font-weight:500;line-height:1.4;margin:2.5rem 0 1rem;font-size:23px}
+small,b,output,.id{font:14px/1.4 'DejaVu Sans Mono',monospace;color:var(--sea)}
+small{letter-spacing:.14em;text-transform:uppercase}p{color:var(--sub);margin:.5rem 0;max-width:74ch}a{color:var(--sea);text-underline-offset:.25em}
+nav{position:sticky;top:0;background:#141b21;display:flex;flex-wrap:wrap;align-items:center;gap:.55rem;border-block:1px solid var(--rule);padding:1rem 0;z-index:1}
+select,input,button{background:#222e36;border:1px solid var(--rule);color:inherit;border-radius:4px;padding:.65rem .8rem;font:inherit;min-width:0}
+button{cursor:pointer}button:hover,select:hover{border-color:var(--sea)}:focus-visible{outline:2px solid var(--sea)}
+input{width:10rem}output{margin-left:auto}
+section{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,390px),1fr));gap:1.25rem}
+article{background:#1b252c;min-width:0}img{display:block;width:100%;height:auto}article>a{display:block;background:#252e35}
+article header{padding:.8rem 1rem;margin:0;gap:12px;align-items:center}article header strong{margin-right:auto;font-size:16px}
+article button{padding:.25rem .55rem;font-size:14px}article button[aria-pressed=true]{color:#10261f;background:var(--sea)}
+details{padding:.7rem 1rem;border-top:1px solid var(--rule);font-size:14px;color:var(--sub)}summary{cursor:pointer}code{display:block;overflow-wrap:anywhere;color:var(--ink);user-select:all;margin:.6rem 0}
+.empty{margin-top:3rem}.compare{border:1px solid var(--sea);padding:0 1rem 1.2rem;margin:1rem 0}.compare h2{margin-top:1rem}.compare section{grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr))}
+@media(max-width:680px){nav{position:static}header{margin-top:1.5rem;gap:.5rem}nav>*{flex:1 1 43%}select,input,button{font-size:14px}}
+</style>
+<header><div><small>Exarust &nbsp; / &nbsp; Estudo de proporções</small><h1>Frente e perfil</h1><p>Compara a malha base à mesma escala e vê as texturas nos retratos. Seleciona dois perfis para os ver lado a lado.</p></div>
+<p><a href="perfis.json" download>Parâmetros JSON</a> &nbsp; / &nbsp; <a href="perfis.txt" download>Perfis Rust v1</a></p></header>
+<nav aria-label="Filtros"><select id="sex" aria-label="Corpo"><option value="">Homem e mulher</option><option value="M">Homem</option><option value="F">Mulher</option></select>
+<select id="category" aria-label="Atributo"><option value="">Todos os atributos</option></select>
+<select id="view" aria-label="Enquadramento"><option value="both">Todas as vistas</option><option value="base">Malha base</option><option value="corpo">Paleta na malha</option><option value="retrato">Só rosto</option></select>
+<input id="query" type="search" placeholder="ID ou nome" aria-label="Pesquisar por ID ou nome"><button id="reset">Limpar filtros</button><output id="count" aria-live="polite"></output></nav>
+<p>A = altura · G = gordura · M = musculatura. Valores visuais de 0 a 100. Na série de idade, o cabelo também fica mais grisalho. As referências neutras repetem-se para facilitar a comparação.</p>
+<aside id="compare" class="compare" hidden></aside><main id="grid"></main>
+<script>
+const rows=/*PROFILES*/[];
+const byId=id=>document.getElementById(id);
+const [sex,category,view,query,count,compare,grid]=['sex','category','view','query','count','compare','grid'].map(byId);
+for(const name of new Set(rows.map(r=>r.section)))category.add(new Option(name,name));
+const selected=[];
+const percent=n=>Math.round(n*100);
+const sexName=r=>r.body==='F'?'Mulher':'Homem';
+function card(r){
+ const article=document.createElement('article');
+ const chosen=selected.includes(r);
+ const folders=r.views.includes(view.value)?[view.value]:r.views;
+ const images=folders.map(f=>`<a href="${f}/${r.id}.png" target="_blank" rel="noopener"><img loading="lazy" width="${f==='retrato'?800:560}" height="${f==='retrato'?424:600}" src="${f}/${r.id}.png" alt="${sexName(r)}, ${r.id}, ${f} de frente e de perfil"></a>`).join('');
+ article.innerHTML=`<header><span class="id">${r.id}</span><strong></strong><button aria-pressed="${chosen}">${chosen?'Remover':'Comparar'}</button></header>${images}
+ <details><summary>Parâmetros e perfil</summary><p>Altura ${percent(r.height)} · Gordura ${percent(r.fullness)} · Músculo ${percent(r.muscle)} · Idade ${percent(r.age)}</p>
+ <p>Pele ${r.skin.map(x=>x.toFixed(2)).join(' / ')} · Cabelo ${r.hair} ${r.hair?(r.wavy?'ondulado':'liso'):''} · Cor ${r.colour.join(' / ')} · Barba ${r.beard}</p>
+ <p>Maxilar, maçãs do rosto, nariz, olhos, lábios e queixo: ${r.face.map(percent).join(' / ')}</p><code></code><a download="${r.id}.txt" href="data:text/plain,${encodeURIComponent(r.profile+'\n')}">Guardar perfil</a></details>`;
+ article.querySelector('strong').textContent=r.label;
+ article.querySelector('code').textContent=r.profile;
+ article.querySelector('button').onclick=()=>{
+  if(chosen)selected.splice(selected.indexOf(r),1);else{if(selected.length===2)selected.shift();selected.push(r)}
+  render();if(selected.length===2)window.scrollTo(0,0);
+ };
+ return article;
+}
+function group(parent,title,list){
+ const heading=document.createElement('h2');heading.textContent=title;
+ const section=document.createElement('section');section.append(...list.map(card));parent.append(heading,section);
+}
+function render(){
+ const q=query.value.toLowerCase().trim();
+ const filtered=rows.filter(r=>(view.value==='both'||r.views.includes(view.value))&&(!sex.value||r.body===sex.value)&&(!category.value||r.section===category.value)&&(!q||`${r.id} ${r.label} ${r.section}`.toLowerCase().includes(q)));
+ count.textContent=`${filtered.length} / ${rows.length} exemplos`;
+ compare.replaceChildren();compare.hidden=!selected.length;
+ if(selected.length)group(compare,'Comparação · '+selected.length+' / 2',selected);
+ grid.replaceChildren();
+ if(!filtered.length)grid.innerHTML='<p class="empty">Sem resultados. Experimenta outro ID ou limpa os filtros.</p>';
+ const groups=new Map();for(const r of filtered){const key=sexName(r)+' / '+r.section;if(!groups.has(key))groups.set(key,[]);groups.get(key).push(r)}
+ for(const [title,list] of groups)group(grid,`${title}  ·  ${list.length}`,list);
+}
+for(const input of [query,sex,category,view])input.oninput=render;
+byId('reset').onclick=()=>{sex.value=category.value=query.value='';view.value='both';render()};render();
+</script></html>

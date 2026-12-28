@@ -4005,7 +4005,19 @@ pub fn merge_dressed(parts: &[DressedPart<'_>]) -> Option<DressedMerge> {
             group: painted_group(part),
         });
     }
-    let merged = crate::merge::merge(&merge_parts)?;
+    let mut merged = crate::merge::merge(&merge_parts)?;
+    for run in &merged.subobjects {
+        if run
+            .material
+            .eq_ignore_ascii_case(crate::human_skin::RACE_SKIN)
+        {
+            let range = run.first_vertex..run.first_vertex + run.vertex_count;
+            smooth_skin_seams(
+                &merged.mesh.positions[range.clone()],
+                &mut merged.mesh.normals[range],
+            );
+        }
+    }
     let mut materials = Vec::with_capacity(merged.subobjects.len());
     for run in &merged.subobjects {
         if run.group.is_none()
@@ -4032,6 +4044,29 @@ pub fn merge_dressed(parts: &[DressedPart<'_>]) -> Option<DressedMerge> {
         materials.push(handle);
     }
     Some(DressedMerge { merged, materials })
+}
+
+/// Skin borders are split between bone meshes. Share their normals in the
+/// assembled rest pose before rebuilding tangents. Keep UVs, hard edges,
+/// weights, eyes and garments separate. The 0.1 mm grid tolerates roundoff
+/// from the local-to-character transforms without joining nearby surfaces.
+fn smooth_skin_seams(positions: &[[f32; 3]], normals: &mut [[f32; 3]]) {
+    let key = |p: &[f32; 3]| p.map(|x| (x * 10000.0).round() as i32);
+    let mut groups = HashMap::with_capacity(positions.len());
+    for (p, n) in positions.iter().zip(normals.iter()) {
+        let entry = groups.entry(key(p)).or_insert((Vec3::ZERO, 0));
+        entry.0 += Vec3::from(*n);
+        entry.1 += 1;
+    }
+    for (p, n) in positions.iter().zip(normals) {
+        let (sum, count) = groups[&key(p)];
+        if count > 1
+            && let Some(unit) = sum.try_normalize()
+            && unit.dot(Vec3::from(*n)) > 0.8
+        {
+            *n = unit.to_array();
+        }
+    }
 }
 
 /// The painted garment a dressed part's run is keyed by: a worn garment's
@@ -6064,6 +6099,24 @@ mod tests {
         assert_eq!(merged.merged.subobjects.len(), 2);
         assert_eq!(merged.materials, [red.clone(), blue.clone()]);
         assert_eq!(merged.merged.subobjects[0].index_count, 6);
+    }
+
+    #[test]
+    fn skin_seams_share_light_without_joining_clothing_or_hard_edges() {
+        let mut positions = [[0.0; 3]; 5];
+        positions[2][0] = 0.2;
+        positions[3][0] = 0.2;
+        let original = [
+            [0.6, 0.8, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0],
+            [1.0, 0.0, 0.0],
+        ];
+        let mut normals = original;
+        smooth_skin_seams(&positions[..4], &mut normals[..4]);
+        assert_eq!(normals[0], normals[1]);
+        assert_eq!(normals[2..], original[2..]);
     }
 
     /// The shipped human body merges into one mesh with its material runs

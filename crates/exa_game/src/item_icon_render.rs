@@ -1244,8 +1244,10 @@ mod tests {
         let item = found.expect("the shipped database has an apparel item with a run-time part");
         let mut icons = app.world_mut().resource_mut::<PanelIcons>();
         let _ = icons.reserve(item.id, 0, Some(&catalogue));
-        // The paint runs on the async pool; the icon waits for it.
-        for _ in 0..200 {
+        // The paint runs on the async pool. A debug paint alone can take
+        // over two seconds, especially alongside the other corpus tests.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
             app.update();
             if app.world().resource::<PanelIcons>().pending[0]
                 .scene

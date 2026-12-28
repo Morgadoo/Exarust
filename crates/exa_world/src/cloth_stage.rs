@@ -700,10 +700,15 @@ pub(crate) fn stage_cloths(
         };
         if let Some((_, countdown)) = owner {
             instance.cloth.owner_sleep = countdown;
-            if let Some(last) = last_frame
-                && last != frame
-            {
-                carry_into_frame(&mut instance.cloth, last, frame);
+        }
+        let follows_node = owner.is_some() || instance.cloth.response.is_some();
+        if follows_node
+            && let Some(last) = last_frame
+            && last != frame
+        {
+            carry_into_frame(&mut instance.cloth, last, frame);
+            if instance.cloth.response.is_some() {
+                instance.cloth.wake_to(cloth::SLEEP_CAP);
             }
         }
         let (object, to_object) = cloth_bound(&instance.cloth, at);
@@ -719,7 +724,7 @@ pub(crate) fn stage_cloths(
         let asleep = instance.cloth.sleep <= 0;
         // A cloth that follows an owner falls along the world's gravity in
         // its node's frame.
-        let gravity = if owner.is_some() {
+        let gravity = if follows_node {
             frame.inverse().transform_vector3(gravity_world)
         } else {
             gravity_world

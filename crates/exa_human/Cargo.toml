@@ -1,0 +1,6 @@
+[package]
+name = "exa_human"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Portable adult human profiles, face controls and clothing occupancy"

@@ -1,7 +1,8 @@
 //! The original's hair program (`shadehar_f`, program class 3), the surface
 //! program the material factory picks for a type-3 record
-//! ([`crate::shader_program::program_for_shader_word`]). `hair.wesl` draws
-//! it; this module holds the same formulas in single precision so the rules
+//! ([`crate::shader_program::program_for_shader_word`]). `hair.wesl` also
+//! provides a separate pigment model for character hair. This module holds
+//! the original formulas in single precision so the rules
 //! are pinned by tests, and the selection and alpha rules the material
 //! loader applies.
 //!
@@ -32,17 +33,17 @@ use bevy::math::Vec3;
 /// `cos = n·h` and `x·h`, `y·h` the half vector along and across the
 /// strands.
 pub fn aniso_d2(ndh: f32, rx: f32, ry: f32, xdh: f32, ydh: f32) -> f32 {
-    let cos2 = ndh * ndh;
+    let cos2 = (ndh * ndh).min(1.0);
     let sin2 = 1.0 - cos2;
     let r_x = xdh / rx;
     let r_y = ydh / ry;
     let d = cos2 + sin2 * (r_x * r_x + r_y * r_y);
-    1.0 / (std::f32::consts::PI * rx * ry * d * d)
+    1.0 / (std::f32::consts::PI * rx * ry * d * d).max(1e-8)
 }
 
 /// The rim colour: `normalize(MatDif)·0.6 + 0.4`.
 pub fn rim_colour(mat_dif: Vec3) -> Vec3 {
-    mat_dif.normalize() * 0.6 + Vec3::splat(0.4)
+    mat_dif / mat_dif.length_squared().max(1e-12).sqrt() * 0.6 + Vec3::splat(0.4)
 }
 
 /// One light's diffuse and specular share on hair.
@@ -74,7 +75,8 @@ pub fn light(s: &HairSurface, l: Vec3, colour: Vec3) -> HairLight {
     let k = (s.rough + 1.0) * (s.rough + 1.0) * 0.125;
     let d = 1.0 / (ndv * (1.0 - k) + k) * 0.25;
     let a2 = s.rough * s.rough;
-    let h = (l + s.v).normalize();
+    let hv = l + s.v;
+    let h = hv / hv.length_squared().max(1e-8).sqrt();
     let hdv = s.v.dot(h).max(0.0);
     let e = (-5.55473 * hdv - 6.98316) * hdv;
     let fs0 = 0.05 + 0.4 * e.exp2();
@@ -114,7 +116,12 @@ pub fn reflection_dir(v: Vec3, n: Vec3, bitangent: Vec3) -> Vec3 {
     let vwr = -v;
     let across = vwr.cross(bitangent);
     let r = across.cross(bitangent);
-    let m = n.lerp(r, 0.7).normalize();
+    let bent = n.lerp(r, 0.7);
+    let m = if bent.length_squared() > 1e-8 {
+        bent.normalize()
+    } else {
+        n
+    };
     vwr - 2.0 * m.dot(vwr) * m
 }
 
@@ -134,11 +141,11 @@ pub enum HairAlpha {
 }
 
 /// The fragment alpha: the branch's value times `MatDif.a` once more at the
-/// end. A `MatEmi.a` of zero divides by zero as the original does.
+/// end. Guard a zero-width edge and clip coverage to the blend range.
 pub fn alpha(source: HairAlpha, mat_dif_a: f32, mat_emi_a: f32) -> f32 {
     let a = match source {
         HairAlpha::Specular => 1.0,
-        HairAlpha::Diffuse { map } => (map - 1.0 + mat_emi_a) / mat_emi_a,
+        HairAlpha::Diffuse { map } => (1.0 - (1.0 - map) / mat_emi_a.max(1e-5)).clamp(0.0, 1.0),
         HairAlpha::Opacity { map } => mat_dif_a * map,
         HairAlpha::Plain => mat_dif_a,
     };
@@ -273,6 +280,19 @@ mod tests {
         assert_eq!(diffuse_colour(dif, Some(map), None), map);
         assert_eq!(diffuse_colour(dif, Some(map), Some(0.5)), map * 0.25);
         assert_eq!(diffuse_colour(dif, None, None), dif);
+    }
+
+    #[test]
+    fn black_hair_in_direct_backlight_keeps_finite_coverage_and_rim() {
+        let surface = HairSurface {
+            mat_dif: Vec3::ZERO,
+            ..head_on()
+        };
+        let lit = light(&surface, -surface.v, Vec3::ONE);
+        assert!(lit.diffuse.is_finite() && lit.diffuse.min_element() > 0.0);
+        assert_eq!(lit.specular, Vec3::ZERO);
+        assert_eq!(alpha(HairAlpha::Diffuse { map: 1.0 }, 0.7, 0.0), 0.7);
+        assert_eq!(alpha(HairAlpha::Diffuse { map: 0.2 }, 1.0, 0.0), 0.0);
     }
 
     #[test]

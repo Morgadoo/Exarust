@@ -148,13 +148,16 @@ physique values and the body morphs they select remain the body's concern
   keeps, removes or rebuilds the hair by comparing the built and wanted
   hair codes. `limb_scale` is the per-limb leg scale's arithmetic (not
   called yet).
+- `wardrobe` defines opt-in everyday outfits. `record::CharacterData`
+  resolves overlapping layers before fitting. The woven surface takes
+  a private material per fabric run, leaving cached paint untouched.
 - `hair` builds a placed character's `CharExt` style under its head part
   (2 ms of styles a frame, so a crowd loads over several frames) by those
   head rules; `exa_assets::hair` gives the record's colour, specular, gloss
   and opacity. Hair is a separate model and is not part of the merged
-  mesh. Not done: the `HarHPC1` texture set of profession bit
-  `0x10000` (the variant's maps do not ship; `look::hair_textures` names
-  both sets) and the creation scene's smoothing. Long hair hangs as cloth
+  mesh. The alternate variant uses the colour, normal and gloss maps of
+  `HarHPC1` from `Textures.rpk` on a private material. The creator and
+  character viewer use the subdivided style cache. Long hair hangs as cloth
   (`hair::hang_as_cloth`): each style node with the cloth marker (the two
   meshes of `hair hula01…05` and `hair husa02`) becomes an
   `exa_world::cloth` cloth pinned by its face flags, the style's roots
@@ -166,6 +169,14 @@ physique values and the body morphs they select remain the body's concern
   character's hair never sleeps; each awake hair is offered only the body
   parts in the nine 6 m cells around it, as the original's grid sector
   walks them (offered every part of the level, exanima01 fell to 16 FPS).
+
+For a custom response, insert `hair::HairPhysics(exa_human::HairMotion { .. })`
+on the character alongside `hair::Hair` before attachment. A hair rebuild
+reads the same component. Each marked part receives a private cloth record
+and the fixed step carries its particles into the new head frame, even on
+an animated preview without an owner body. Firm pins are restored after
+contacts; a smooth falloff along the first 6 cm reduces abrupt bending at
+the roots. Unmarked cuts remain rigid. See [motion options](../../docs/DEBUGGING.md#hair-motion).
 
 ## The dressed mesh
 

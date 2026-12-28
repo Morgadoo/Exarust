@@ -145,9 +145,7 @@ pub fn beard_textures(index: usize) -> Option<[String; 2]> {
 /// The hair maps of the material pass: colour, normal and gloss. The
 /// original's hair material names one of two sets, chosen by the record's
 /// profession bit `0x10000`: `harhps1…` by default and `harhpc1…` for the
-/// variant. Only the `S` set ships in `CharExt.rpk`; the variant's maps are
-/// absent, so the material keeps the maps the style's own material names.
-/// The creation preview's hair material always names the `C` set.
+/// variant. Both sets are in `Textures.rpk`; `CharExt.rpk` stores styles.
 pub fn hair_textures(light_variant: bool) -> [&'static str; 3] {
     if light_variant {
         ["harhpc1d", "harhpc1n", "harhpc1g"]
