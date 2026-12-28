@@ -316,9 +316,23 @@ pub fn skin_params_of(kind: SkinKind, tone: [f32; 3]) -> ExaParams {
         diffuse: Vec3::from_array(tone).extend(1.0),
         specular: Vec3::splat(F0).extend(GLOSS),
         flags: flags::LIT | flags::PACKED_SPECULAR | flags::SUBSURFACE | flags::TINT_AS_SRGB,
+        flags2: if matches!(kind, SkinKind::Human) {
+            exa_render::material::flags2::HUMAN_SKIN
+        } else {
+            0
+        },
         subsurface: linear_rgb(kind.scatter()).extend(SCATTER_BLUR),
         ..default()
     }
+}
+
+/// The generated surface's green channel already contains the gloss scale.
+/// Its colour is tinted in the composite, with one sRGB decode on sampling.
+fn composite_params(kind: SkinKind) -> ExaParams {
+    let mut params = skin_params_of(kind, [1.0; 3]);
+    params.specular.w = 1.0;
+    params.flags &= !flags::TINT_AS_SRGB;
+    params
 }
 
 /// A composite job's decoded race, layer and beard maps: everything the
@@ -495,14 +509,10 @@ impl ModelLoader<'_> {
     ) -> Handle<ExaMaterial> {
         let kind = SkinKind::of_stem(&job.stem);
         let mut mat = ExaMaterial {
-            params: skin_params_of(kind, [1.0; 3]),
+            params: composite_params(kind),
             environment: self.environment_map(),
             ..default()
         };
-        // The maps carry the tone; the material no longer tints them in
-        // sRGB space.
-        mat.params.diffuse = Vec4::ONE;
-        mat.params.flags &= !flags::TINT_AS_SRGB;
         mat.params.texture_bias = self.cache.textures.settings().lod_bias();
         mat.diffuse_map = Some(self.images.add(images.colour));
         mat.specular_map = Some(self.images.add(images.surface));
@@ -739,6 +749,26 @@ mod tests {
         assert!((tan[2] - 0.059).abs() < 0.002, "{tan:?}");
         let twice = exa_render::material::linear(exa_render::material::linear(0.8) * 0.46);
         assert!(twice < tan[0] * 0.6, "{twice}");
+    }
+
+    #[test]
+    fn generated_skin_scales_gloss_once_and_keeps_scatter_separate() {
+        let fallback = skin_params(SkinKind::Human);
+        let ready = composite_params(SkinKind::Human);
+        assert_eq!(ready.subsurface, fallback.subsurface);
+        assert_ne!(ready.flags2 & exa_render::material::flags2::HUMAN_SKIN, 0);
+        assert_eq!(
+            composite_params(SkinKind::Ancient).flags2 & exa_render::material::flags2::HUMAN_SKIN,
+            0
+        );
+        assert_eq!(ready.flags & flags::TINT_AS_SRGB, 0);
+        for gloss in [0.0, 0.25, 0.5, 1.0] {
+            let packed = skin_composite::specular_texel(gloss);
+            assert_eq!(
+                1.0 - fallback.specular.w * gloss,
+                1.0 - ready.specular.w * packed[1]
+            );
+        }
     }
 
     #[test]

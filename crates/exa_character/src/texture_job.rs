@@ -18,6 +18,20 @@ use crate::look::{
 };
 use exa_formats::races::LOOK_FEMALE_TEXTURES;
 
+/// Geometry stores the four shared build weights at 0..4, while the
+/// texture controller reads the female maps from 6..10. Populate its
+/// separate bank without applying the same morph twice to the mesh.
+pub fn skin_weights(physique: &exa_formats::morph::Physique) -> Vec<f32> {
+    let mut weights = physique.weights(12);
+    if physique.female {
+        // The first female slot can already carry a feral contribution.
+        for i in 0..4 {
+            weights[6 + i] += weights[i];
+        }
+    }
+    weights
+}
+
 /// The generator's skin job.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SkinJob {
@@ -416,7 +430,7 @@ mod tests {
         let races = exa_formats::races::parse(resource.get("races.rdb").unwrap()).unwrap();
         let look = exa_formats::races::of_character(&races, character.race).map_or(0, |r| r.look);
         let physique = Physique::of_record(&character.record);
-        let weights = physique.weights(12);
+        let weights = skin_weights(&physique);
         let exists = |name: &str| game.texture(name).is_some();
         let mut job = SkinJob::of_record(
             crate::factory::PIXEL_FORMAT,
@@ -519,6 +533,28 @@ mod tests {
         for darkening in [None, Some(0.0), Some(f32::NAN)] {
             job.darkening = darkening;
             assert!(job.composite_job().unwrap().decomp.is_none());
+        }
+    }
+
+    #[test]
+    fn both_builds_drive_their_own_muscle_map_without_duplicating_geometry() {
+        for female in [false, true] {
+            let record = CharacterRecord {
+                female,
+                physique: [0.5, 0.0],
+                ..Default::default()
+            };
+            let shape = exa_formats::morph::Physique::of_record(&record);
+            let weights = skin_weights(&shape);
+            let job =
+                SkinJob::of_record(3, "human", &record, 0x1bf, &weights, &mut || 1, &|_| true);
+            assert_eq!(job.layers.len(), 1);
+            assert_eq!(
+                job.layers[0].texture,
+                if female { "humannrmf3" } else { "humannrmm3" }
+            );
+            assert_eq!(job.layers[0].amount, 1.0);
+            assert_eq!(shape.weights(12)[8], 0.0);
         }
     }
 

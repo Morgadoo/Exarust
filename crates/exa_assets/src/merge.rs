@@ -24,7 +24,7 @@
 //! occlusion mark fades the merged vertices on the border of the marked
 //! region ([`occlusion_alpha`]).
 
-use exa_formats::morph::{Frame, place, unturn};
+use exa_formats::morph::{Frame, place};
 use exa_formats::rfc::{Mesh, MeshGroup, SkinWeights};
 
 /// One part of the merged character mesh.
@@ -278,7 +278,10 @@ pub fn merge(parts: &[MergePart]) -> Option<Merged> {
                 materials.len() - 1
             }
         };
-        let turn = |d: [f32; 3]| unturn(&part.frame, d);
+        // The bone's rigid frame takes both positions and normals from
+        // part space into character space. Normals omit translation.
+        let [x, y, z, _] = part.frame;
+        let rotation = [x, y, z, [0.0; 3]];
         let uvs = source.uvs.as_deref();
         let colours = source.colors.as_deref();
         if uvs.is_some() {
@@ -307,7 +310,7 @@ pub fn merge(parts: &[MergePart]) -> Option<Merged> {
             let p = source.positions.get(v).copied().unwrap_or([0.0; 3]);
             appended.positions.push(place(&part.frame, p));
             let n = source.normals.get(v).copied().unwrap_or([0.0, 1.0, 0.0]);
-            appended.normals.push(turn(n));
+            appended.normals.push(place(&rotation, n));
             appended
                 .uvs
                 .push(uvs.and_then(|u| u.get(v)).copied().unwrap_or([0.0, 0.0]));
@@ -1119,10 +1122,11 @@ mod tests {
     /// a hidden part never reaches the mesh.
     #[test]
     fn a_part_is_placed_by_its_frame_and_hidden_parts_are_left_out() {
-        let body = mesh(
+        let mut body = mesh(
             &[[1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [1.0, 1.0, 0.0]],
             &[0, 1, 2],
         );
+        body.normals.fill([0.0, 0.0, 1.0]);
         let hidden = mesh(
             &[[9.0, 9.0, 9.0], [9.0, 9.0, 9.0], [9.0, 9.0, 9.0]],
             &[0, 1, 2],
@@ -1146,7 +1150,7 @@ mod tests {
             merged.positions[..3],
             [[0.0, 0.1, -1.0], [0.0, 0.1, -2.0], [0.0, 1.1, -1.0]]
         );
-        assert_eq!(merged.normals[0], [0.0, 1.0, 0.0]);
+        assert_eq!(merged.normals[0], [1.0, 0.0, 0.0]);
         assert_eq!(merged.indices, [0, 1, 2]);
         assert!(merged.skin.is_none());
     }

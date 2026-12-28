@@ -37,6 +37,7 @@
 //! after the step.
 
 use bevy::math::Vec3;
+use bevy::prelude::Component;
 use bevy::render::render_resource::Face;
 
 use crate::body::BODY_HZ;
@@ -368,6 +369,14 @@ fn tile_cell(cm: f32) -> (i64, f32) {
     (i64::from(cell), scaled - cell as f32)
 }
 
+/// Optional local styling force and extra acceleration in world m/s².
+/// Kept outside the file's cloth record and carried with the simulation.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Default)]
+pub struct ClothResponse {
+    pub stiffness: f32,
+    pub wind: Vec3,
+}
+
 /// The cloth a step advances.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Cloth {
@@ -407,6 +416,7 @@ pub struct Cloth {
     /// The shipped cloth draws both faces.
     pub double_sided: bool,
     /// Distance along the mesh from the nearest pin, in centimetres.
+    /// Styled hair measures from firm scalp anchors only.
     /// Unreachable vertices stay infinite. With no pins, vertex 0 is the source.
     pub distances: Vec<f32>,
     /// Whether the rustle loop plays this tick, and at what volume and
@@ -430,6 +440,7 @@ pub struct Cloth {
     /// ([`crate::cloth_record`]): its drag, retention, gravity scale,
     /// padding, slide, pass count and constraint mode.
     pub record: crate::cloth_record::ClothRecord,
+    pub response: Option<ClothResponse>,
     /// The bodies a particle-mode cloth takes this tick, in the sector's
     /// order ([`crate::cloth_body::touch_particles`]); a triangle-mode cloth
     /// takes [`Cloth::bodies`] instead.
@@ -437,6 +448,24 @@ pub struct Cloth {
 }
 
 impl Cloth {
+    /// A loose pin is a spring, not a scalp anchor. Use only firm pins for
+    /// the shoulder of the bend, leaving fully loose locks unconstrained.
+    pub fn set_response(&mut self, response: ClothResponse) {
+        self.response = Some(response);
+        let anchors: Vec<_> = self
+            .pins
+            .iter()
+            .filter(|pin| pin.weight == FIRM_PIN)
+            .map(|p| p.index)
+            .collect();
+        if anchors.is_empty() {
+            self.distances.fill(f32::INFINITY);
+        } else if anchors.len() != self.pins.len() {
+            let triangles: Vec<_> = self.triangles.iter().map(|t| [t.a, t.b, t.c]).collect();
+            self.distances = geodesic(&self.rest, &triangles, &anchors);
+        }
+    }
+
     pub fn new(particles: Vec<Particle>) -> Self {
         Self {
             particles,
@@ -465,6 +494,7 @@ impl Cloth {
             grabs: Vec::new(),
             rest: Vec::new(),
             record: crate::cloth_record::ClothRecord::LEVEL,
+            response: None,
             particle_bodies: Vec::new(),
         }
     }
@@ -955,7 +985,14 @@ pub fn integrate(cloth: &mut Cloth, gravity: Vec3, wind: Option<WindAt>) -> Opti
         let mean = cloth.mean_velocity;
         let keep = cloth.record.retention();
         let drag = cloth.record.mean_drag;
-        let gravity = cloth.record.gravity(gravity);
+        let mut gravity = cloth.record.gravity(gravity);
+        if let Some(response) = cloth.response {
+            let extra = response.wind * (100.0 / (BODY_HZ * BODY_HZ));
+            let local = wind.map_or(extra, |at| at.to_world.inverse().transform_vector3(extra));
+            if local.is_finite() {
+                gravity += local;
+            }
+        }
         for particle in &mut cloth.particles {
             if !particle.position.is_finite() || !particle.previous.is_finite() {
                 continue;
@@ -989,6 +1026,17 @@ pub fn integrate(cloth: &mut Cloth, gravity: Vec3, wind: Option<WindAt>) -> Opti
                 .in_frame(at.to_world.transform_point3(particle.previous));
             let push = (0.25 + at.wind.sample(place.x, place.y)) * at.wind.strength;
             particle.position += direction * push;
+        }
+    }
+    // Apply once per tick before the edge solver, independent of the pass
+    // count. A spring towards the local rest shape preserves styled locks.
+    if awake
+        && let Some(response) = cloth.response
+        && response.stiffness > 0.0
+    {
+        let gain = (response.stiffness.min(1.0) * 28.0 / BODY_HZ).powi(2);
+        for (particle, &rest) in cloth.particles.iter_mut().zip(&cloth.rest) {
+            particle.position += (rest - particle.position) * gain;
         }
     }
     // The motion energy and the rustle are the integrate slot's, which only
@@ -1101,6 +1149,32 @@ pub fn after_bodies(cloth: &mut Cloth, awake: bool) {
 /// pushes included, as the original reads its reaction after its
 /// contacts). `awake` is the cloth's state at the body stage.
 pub fn finish_step(cloth: &mut Cloth, before: &[Vec3], awake: bool) {
+    // Edge relaxation and contacts may displace a firm anchor. Both draw
+    // endpoints must follow the scalp, even during interpolation.
+    if cloth.response.is_some() {
+        // Blend the root constraint into the first 6 cm along the mesh.
+        // Limit the bend near the scalp without tying down the loose tips.
+        for ((p, &rest), &distance) in cloth
+            .particles
+            .iter_mut()
+            .zip(&cloth.rest)
+            .zip(&cloth.distances)
+        {
+            if distance > 0.0 && distance < 6.0 {
+                let t = distance / 6.0;
+                let freedom = t * t * (3.0 - 2.0 * t);
+                p.position = rest + (p.position - rest) * freedom;
+            }
+        }
+        for pin in &cloth.pins {
+            if pin.weight == FIRM_PIN
+                && let Some(p) = cloth.particles.get_mut(pin.index)
+            {
+                p.position = pin.rest;
+                p.previous = pin.rest;
+            }
+        }
+    }
     let mut awake = awake;
     if awake && cloth.sleep < 2 {
         cloth.sleep = 0;

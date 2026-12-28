@@ -924,7 +924,7 @@ pub fn character_skin_at(
 ) -> (SkinLook, Option<exa_assets::SkinCompositeJob>) {
     let lower = model_name.to_ascii_lowercase();
     let stem = lower.strip_suffix("base.rfc").unwrap_or(&lower).to_string();
-    let weights = physique.weights(12);
+    let weights = exa_character::texture_job::skin_weights(physique);
     let mut state = seed;
     let mut fresh = || {
         state = exa_character::look::random_step(state);
@@ -967,7 +967,7 @@ pub fn character_retexture(
 ) -> (SkinLook, Option<exa_assets::SkinCompositeJob>) {
     let lower = model_name.to_ascii_lowercase();
     let stem = lower.strip_suffix("base.rfc").unwrap_or(&lower).to_string();
-    let weights = physique.weights(12);
+    let weights = exa_character::texture_job::skin_weights(physique);
     let mut state = seed;
     let mut fresh = || {
         state = exa_character::look::random_step(state);

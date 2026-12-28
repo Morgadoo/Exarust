@@ -38,6 +38,9 @@ pub struct ViewerPlugin;
 
 impl Plugin for ViewerPlugin {
     fn build(&self, app: &mut App) {
+        if app.world().resource::<Options>().skeleton {
+            app.add_systems(Update, draw_skeleton.in_set(exa_physics::FramePhase::Gui));
+        }
         app.insert_resource(ClearColor(Color::srgb(0.01, 0.01, 0.012)))
             .insert_resource(exa_world::environment::reference_ambient())
             .add_systems(Startup, setup)
@@ -181,6 +184,36 @@ impl Plugin for ViewerPlugin {
             // After the hand's own let-go of what it does not hold.
             .add_systems(PostUpdate, poke_mechanisms_at_frame
                 .in_set(exa_physics::FramePostPhase::Prepare));
+    }
+}
+
+/// A sparse rig view, using the same interpolated pose as draw_bodies.
+/// Parent indices refer to physical parts, not the file's bone numbers.
+fn draw_skeleton(
+    time: Res<Time<Fixed>>,
+    bodies: Query<&exa_physics::body::Ragdoll, With<exa_assets::BodyModel>>,
+    mut lines: Gizmos<exa_game::body_overlay::BodyGizmos>,
+) {
+    let alpha = time.overstep_fraction();
+    for body in &bodies {
+        let points: Vec<Vec3> = body
+            .parts
+            .iter()
+            .map(|p| p.drawn(alpha).translation.into())
+            .collect();
+        for (part, &point) in body.parts.iter().zip(&points) {
+            let colour = match part.bone {
+                2..=4 | 11..=13 | 17 => Color::srgb(0.13, 0.87, 1.0),
+                5..=7 | 14..=16 | 18 => Color::srgb(1.0, 0.57, 0.16),
+                _ => Color::WHITE,
+            };
+            if let Some(&parent) = part.parent.and_then(|i| points.get(i)) {
+                lines.line(parent, point, colour);
+            }
+            lines
+                .sphere(Isometry3d::from_translation(point), 0.012, colour)
+                .resolution(10);
+        }
     }
 }
 
@@ -328,39 +361,63 @@ fn setup(
             None => error!("unknown pack {pack}"),
         },
         View::Character { motion } => {
+            if let Some(sheet) = &options.human_sheet {
+                if let Err(why) =
+                    sheet.spawn(&mut commands, &mut loader, options.appearance.pigment)
+                {
+                    error!("human sheet: {why}");
+                    commands.write_message(AppExit::from_code(2));
+                }
+                return;
+            }
             let (moveset, action) = motion
                 .split_once('/')
                 .unwrap_or(("Default", motion.as_str()));
             commands.insert_resource(exa_anim::Motions::load(&game));
-            let race = options.race.and_then(|r| {
-                let races = game
-                    .0
-                    .pack(PackKind::Resource)
-                    .and_then(|p| p.get("races.rdb"))
-                    .and_then(|b| exa_formats::races::parse(b).ok())?;
-                exa_formats::races::of_character(&races, r).cloned()
-            });
+            let race_id = options.race.unwrap_or(exa_character::HUMAN);
+            let items = if race_id == exa_character::HUMAN
+                && (options.appearance.seed.is_some()
+                    || options.appearance.wardrobe.is_some()
+                    || !options.outfit.is_empty())
+            {
+                exa_character::objdb_items(loader.game)
+            } else {
+                Vec::new()
+            };
+            let record = options.appearance.preview(
+                race_id,
+                options.physique,
+                &items,
+                if race_id == exa_character::HUMAN {
+                    &options.outfit
+                } else {
+                    &[]
+                },
+            );
+            let race = game
+                .0
+                .pack(PackKind::Resource)
+                .and_then(|p| p.get("races.rdb"))
+                .and_then(|b| exa_formats::races::parse(b).ok())
+                .and_then(|races| exa_formats::races::of_character(&races, race_id).cloned());
             let (body_name, moveset) = match &race {
                 // The race's own moveset stands in for the shared one.
                 Some(r) if moveset == "Default" => (r.model(), r.moveset()),
                 Some(r) => (r.model(), moveset),
                 None => (model::BODY_MODEL.to_string(), moveset),
             };
-            // Morphed by `--physique`, else as the model stores it.
-            let morph = options
-                .physique
-                .map(|p| exa_assets::BodyMorph::of_model(&body_name, p));
+            let physique = Physique::of_record(&record);
+            let face = options.appearance.face();
+            let morph = (race_id == exa_character::HUMAN
+                || physique != Physique::NEUTRAL
+                || options.physique.is_some())
+            .then(|| {
+                let mut m = exa_assets::BodyMorph::of_model(&body_name, physique);
+                m.face = face;
+                m
+            });
             if let Some(body) = loader.morphed_model(PackKind::Resource, &body_name, morph.as_ref())
             {
-                // No record: the preview body keeps the middle tone and the
-                // race's own look.
-                let physique = options.physique.unwrap_or(Physique::NEUTRAL);
-                let record = CharacterRecord {
-                    skin: exa_assets::human_skin::MIDDLE_TONE,
-                    search_seed: 3,
-                    female: physique.female,
-                    ..CharacterRecord::default()
-                };
                 let (skin_look, skin_composite) = character_skin_at(
                     loader.cache.textures.settings().texture_detail,
                     loader.game,
@@ -371,10 +428,41 @@ fn setup(
                     0x0BAD_5EED,
                 );
                 let root = exa_world::spawn_model(&mut commands, &body, None);
+                if let Some(style) = options.appearance.wardrobe
+                    && race_id == exa_character::HUMAN
+                {
+                    commands.entity(root).insert(style);
+                }
+                let outfit = if race_id == exa_character::HUMAN {
+                    let look =
+                        exa_world::record_look(&record, |id| items.iter().find(|i| i.id == id));
+                    info!(
+                        "human preview: {physique:?}, hair {}, worn {:?}",
+                        record.hair_style,
+                        look.worn.iter().map(|w| &w.model).collect::<Vec<_>>()
+                    );
+                    exa_character::Outfit::from_worn(&look.worn)
+                } else {
+                    exa_character::Outfit::of_models(&options.outfit)
+                };
+                if record.hair_style != 0 {
+                    if let Some(motion) = options.appearance.motion {
+                        commands
+                            .entity(root)
+                            .insert(exa_character::hair::HairPhysics(motion));
+                    }
+                    if let Some(pigment) = options.appearance.pigment {
+                        commands.entity(root).insert(pigment);
+                    }
+                    commands.entity(root).insert((
+                        exa_game::creator_view::hair_of(&record, race.as_ref()),
+                        exa_character::hair::PreviewHair,
+                    ));
+                }
                 commands.entity(root).insert((
                     exa_anim::Animator::new(moveset, action),
                     exa_anim::FrameClips,
-                    exa_character::Outfit::of_models(&options.outfit),
+                    outfit,
                     exa_character::blood::DebugWoundTarget,
                     exa_assets::BodyModel(body_name.clone()),
                     skin_look,
@@ -392,7 +480,16 @@ fn setup(
                     commands.entity(root).insert(exa_character::WearsUnderwear);
                 }
                 if options.race.is_none_or(human_frame) {
+                    let stats = CharacterStats::derive(
+                        &record,
+                        race.as_ref(),
+                        Spawn {
+                            story: false,
+                            dead: false,
+                        },
+                    );
                     commands.entity(root).insert(exa_physics::body::Physical {
+                        stats: body_stats(&stats),
                         race: race
                             .as_ref()
                             .map_or(RaceMuscles::HUMAN, |r| race_muscles(&r.body)),
@@ -1891,13 +1988,7 @@ fn spawn_players(
     };
     // What an outfit given by its models weighs: the first painted item
     // worn as each, without skills or a shield.
-    let items = game
-        .0
-        .pack(PackKind::Resource)
-        .and_then(|p| p.get("objdb.rdb"))
-        .and_then(|b| exa_formats::rdb::Database::parse(b).ok())
-        .map(|db| exa_formats::objdb::items(&db))
-        .unwrap_or_default();
+    let items = exa_character::objdb_items(&game.0);
     let outfit_encumbrance = |models: &[String]| {
         let worn: Vec<_> = models
             .iter()
@@ -1919,12 +2010,40 @@ fn spawn_players(
             ))
             .id()
     });
-    // The player's body: morphed by `--physique`, else by the record the
-    // character creator committed, else as the model stores it.
-    let morph = options
-        .physique
-        .or_else(|| created.map(Physique::of_record))
-        .map(|p| exa_assets::BodyMorph::of_model(model::BODY_MODEL, p));
+    // Keep a saved/created character's skin seed, apparel and hair. Named
+    // appearance overrides affect only the working copy used for this spawn.
+    let mut player_record = created.cloned().unwrap_or_else(|| CharacterRecord {
+        skin: exa_assets::human_skin::MIDDLE_TONE,
+        physique: Physique::NEUTRAL.build,
+        hair_colour: exa_formats::characters::DEFAULT_HAIR_COLOUR,
+        search_seed: 1,
+        ..CharacterRecord::default()
+    });
+    options
+        .appearance
+        .apply(&mut player_record, options.physique);
+    if let Some(feral) = options.feral {
+        player_record.feral = feral;
+    }
+    let clothing = options.appearance.clothes(&options.outfit);
+    if saved.is_none() && !clothing.is_empty() {
+        let mut data = exa_character::record::CharacterData::of_record(player_record);
+        data.worn.clear();
+        data.dress_models(&clothing, &items);
+        player_record = data.into_record();
+    }
+    let player_physique = Physique::of_record(&player_record);
+    let face = options.appearance.face();
+    let morph = (created.is_some()
+        || options.physique.is_some()
+        || !clothing.is_empty()
+        || player_physique != Physique::NEUTRAL
+        || face != Default::default())
+    .then(|| {
+        let mut m = exa_assets::BodyMorph::of_model(model::BODY_MODEL, player_physique);
+        m.face = face;
+        m
+    });
     let player_body = existing
         .is_none()
         .then(|| loader.morphed_model(PackKind::Resource, model::BODY_MODEL, morph.as_ref()))
@@ -1935,38 +2054,28 @@ fn spawn_players(
         .then(|| loader.model(PackKind::Resource, model::BODY_MODEL))
         .flatten();
     if let (Some(player_body), Some(body)) = (player_body, duellist_body) {
-        // The creator's record when one was committed; otherwise a human
-        // of the middle tone. The feral level is the command line's.
-        let player_record = match created {
-            Some(record) => CharacterRecord {
-                search_seed: 1,
-                feral: options.feral.unwrap_or(record.feral),
-                ..record.clone()
-            },
-            None => CharacterRecord {
-                skin: exa_assets::human_skin::MIDDLE_TONE,
-                search_seed: 1,
-                feral: options.feral.unwrap_or(0.0),
-                ..CharacterRecord::default()
-            },
-        };
-        let player_physique = morph.as_ref().map_or(Physique::NEUTRAL, |m| m.physique);
+        let human = exa_formats::races::of_character(&races, exa_character::HUMAN);
         let (player_look, player_composite) = character_skin_at(
             loader.cache.textures.settings().texture_detail,
             loader.game,
             model::BODY_MODEL,
             &player_record,
-            exa_formats::races::of_character(&races, exa_character::HUMAN).map_or(0, |r| r.look),
+            human.map_or(0, |r| r.look),
             &player_physique,
             0x51ED_270B,
         );
         let model = exa_world::spawn_model(commands, &player_body, None);
+        if let Some(style) = options.appearance.wardrobe
+            && saved.is_none()
+        {
+            commands.entity(model).insert(style);
+        }
         commands.entity(model).insert((
             Transform::from_rotation(Quat::from_rotation_y(yaw)),
             exa_anim::Animator::new("Default", "Idle"),
             exa_game::player::PlayerBody::new(yaw),
             exa_physics::body::locomotion::Locomotion::facing(yaw),
-            exa_character::Outfit::of_models(&options.outfit),
+            exa_character::Outfit::default(),
             exa_assets::BodyModel(model::BODY_MODEL.into()),
             player_look,
             ChildOf(player),
@@ -1979,13 +2088,22 @@ fn spawn_players(
                 "player: the created character {:?} (physique {:?}, skin {:?}, hair {})",
                 record.name, record.physique, record.skin, record.hair_style
             );
-            commands.entity(model).insert((
-                Name::new(record.name.clone()),
-                exa_game::creator_view::hair_of(
-                    &player_record,
-                    exa_formats::races::of_character(&races, exa_character::HUMAN),
-                ),
-            ));
+            commands
+                .entity(model)
+                .insert(Name::new(record.name.clone()));
+        }
+        if created.is_some() || player_record.hair_style != 0 {
+            if let Some(motion) = options.appearance.motion {
+                commands
+                    .entity(model)
+                    .insert(exa_character::hair::HairPhysics(motion));
+            }
+            if let Some(pigment) = options.appearance.pigment {
+                commands.entity(model).insert(pigment);
+            }
+            commands
+                .entity(model)
+                .insert(exa_game::creator_view::hair_of(&player_record, human));
         }
         if !options.powers.is_empty() {
             info!("player knows powers: {:x?}", options.powers);
@@ -2017,54 +2135,44 @@ fn spawn_players(
         if let Some(m) = morph {
             commands.entity(model).insert(m);
         }
-        let feral = options.feral.unwrap_or(0.0);
-        let mut stats = new_human(feral).with_encumbrance(outfit_encumbrance(&options.outfit));
-        if let Some(saved) = saved {
-            // A loaded save's player wears and holds what its record does,
-            // and its stats are its record's.
+        let feral = player_record.feral;
+        let mut stats = CharacterStats::derive(&player_record, human, Spawn { story, dead: false });
+        if created.is_some() || !player_record.worn.is_empty() {
+            // Both the creator and a save supply worn items. Only a save
+            // has a world item database and restores the hands here.
             // A tagged id is the save's world record of that id (the
             // save's world tier is the live one after the load); an untagged
             // id is the game's template.
             let find = |id: u32| {
                 if id & exa_formats::objdb::TAG_MASK != 0 {
-                    saved.items.iter().find(|item| item.id == id)
+                    saved?.items.iter().find(|item| item.id == id)
                 } else {
                     items.iter().find(|item| item.id == id)
                 }
             };
             let record = &player_record;
             let look = exa_world::record_look(record, find);
-            stats = CharacterStats::derive(
-                record,
-                exa_formats::races::of_character(&races, exa_character::HUMAN),
-                Spawn { story, dead: false },
-            )
-            .with_encumbrance(exa_formats::encumbrance::of_record(record, find))
-            .with_weightless(
-                exa_formats::encumbrance::WornSpecials::of_record(record, find).weightless,
-            );
+            stats = stats
+                .with_encumbrance(exa_formats::encumbrance::of_record(record, find))
+                .with_weightless(
+                    exa_formats::encumbrance::WornSpecials::of_record(record, find).weightless,
+                );
             info!(
-                "player: the saved character {:?} wears {} items and holds {:?}",
+                "player: the character {:?} wears {} items and holds {:?}",
                 record.name,
                 look.worn.len(),
                 look.held.as_ref().map(|(model, _)| model.clone())
             );
-            commands.entity(model).insert((
-                exa_character::Outfit(
-                    look.worn
-                        .iter()
-                        .map(|worn| exa_character::Garment {
-                            model: worn.model.clone(),
-                            appearance: worn.appearance,
-                            hides: Some(worn.hides),
-                            armour: worn.armour,
-                        })
-                        .collect(),
-                ),
-                exa_character::record::CharacterData::of_record(record.clone()),
-                exa_items::possession::Possessions::of_record(record),
-            ));
-            if options.weapon.is_none()
+            commands
+                .entity(model)
+                .insert(exa_character::Outfit::from_worn(&look.worn));
+            if saved.is_some() {
+                commands
+                    .entity(model)
+                    .insert(exa_items::possession::Possessions::of_record(record));
+            }
+            if saved.is_some()
+                && options.weapon.is_none()
                 && let Some((model_name, weapon)) = look.held.clone()
             {
                 commands.entity(model).insert(exa_character::Wielded {
@@ -2072,7 +2180,8 @@ fn spawn_players(
                     weapon,
                 });
             }
-        } else if story {
+        }
+        if story || saved.is_some() {
             // The story's player always has a record, as the original's
             // does: the creator's, or the new character's. The story's
             // experience and its script events read and write it.

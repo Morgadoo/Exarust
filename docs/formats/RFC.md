@@ -266,7 +266,11 @@ each corner, weighted by the corner's angle from the arc-cosine
 approximation `√(1 − c)·(1.571 − 0.1945c + 0.111c² − 0.111c³)` of the
 cosine c between the corner's two edges (0 when the product of their
 squared lengths is not above `0x33FFFFD7`, or c ≥ 1), and the sum is
-normalised. With triangle flags, a face carrying `0x10000` counts only for
+normalised. Exarust converts both edge vectors back to centimetres for
+the angle calculation: the length product has units of cm⁴. Applying
+the same cutoff in metres left 222 of the base female head's 606 normals
+pointing straight up. `human_face_normals_survive_small_triangles` checks
+both body variants at three builds. With triangle flags, a face carrying `0x10000` counts only for
 a group no face without it has reached. The faces are walked in the
 original's incidence order: per position element, the corners last face
 first and each face's corners last first, the list then cut into

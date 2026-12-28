@@ -681,6 +681,68 @@ exarust --no-gi --no-supersample --size 960x540 --all-rooms \
 
 ## Physique
 
+`character Idle` previews one character. To reproduce a combination, use
+`--human-seed N` in the human character view. This uses the arena generator
+with level and outfit level 2. A supplied `--outfit` replaces the generated
+clothes. `--physique` replaces the generated shape. Individual controls
+then override just the requested fields, in any argument order:
+
+| option | values |
+|---|---|
+| `--gender` | `male` or `female` |
+| `--human-profile file` | `character` only: one saved v1 row; named controls and wardrobe still apply |
+| `--body-fat` | 0…1, horizontal build coordinate |
+| `--muscle` | 0…1, inverse vertical build coordinate |
+| `--height` | 0 shortest, 0.5 middle, 1 tallest; record height is `1 − 2v` |
+| `--age` | 0…1, appearance only |
+| `--skin-tone` | two comma-separated picker coordinates, each 0…1 |
+| `--hair` | 0 bald, 1…12 installed styles in pack order |
+| `--hair-type` | `straight` or `wavy` |
+| `--hair-colour` | three picker bytes, each 0…255, in hue/saturation/value order |
+| `--hair-pigment` | `melanin,redness,white`, each 0…1. Direct optical override for hair, including portraits. Leaves the picker bytes, beard and profile unchanged. |
+| `--hair-physics` | `on` for simulated locks or `off` to follow the head rigidly |
+| `--hair-stiffness` | 0…1, return toward the styled rest shape; 0 by default |
+| `--hair-damping` | 0…1, fraction of velocity lost in one second before the solver's global damping; default 0.5 |
+| `--hair-drag` | 0…1, velocity blending toward the locks' mean per tick; default 0.2 |
+| `--hair-gravity` | 0…2, gravity multiplier; default 1 |
+| `--hair-passes` | 1…8, constraint iterations per tick; default 2 |
+| `--hair-wind` | `x,y,z`, extra acceleration along world axes in m/s², each −20…20; default `0,0,0` |
+| `--beard` | 0 off, 1…6 variants on a male human |
+| `--face` | six 0…1 values: jaw width, cheek projection, nose projection, eye spacing, lip fullness and chin length. 0.5 is neutral. |
+| `--wardrobe` | `casual` (V-neck, denim blue trousers, shoes), `workwear` (buttoned shirt, olive trousers, belt and boots), `classic` (pale shirt, waistcoat, dark trousers and shoes) |
+| `--skeleton` | draw the active body hierarchy over the model: cyan right, orange left, white centre |
+
+Fullness and muscle are visual labels for the two coupled picker axes.
+They do not measure body fat percentage or strength. In the interactive
+creator, drag the physique field, then use NEXT to reach APPAREL. Click
+`+` to equip or `-` to remove. The available list is an Exarust selection
+of basic clothes; named story backgrounds keep their preset kit. The last
+requested garment displaces any earlier garment occupying the same bits
+of a layer, unless a conflicting garment is locked. Separate layers can
+coexist. A model without a wearable database entry is skipped with a warning.
+
+```bash
+exarust character Idle --human-seed 5489
+exarust character Idle --human-seed 5489 --wardrobe classic --face 0.7,0.3,0.6,0.4,0.55,0.8
+exarust character Walk --human-seed 12 --wardrobe casual --skeleton --fixed-frames --shove 20 --joint-trace joints.csv
+exarust character Idle --gender female --body-fat 0.3 --muscle 0.8 --height 0.75 \
+  --age 0.2 --hair 2 --hair-type wavy --hair-colour 65,185,40 \
+  --outfit leathjac_a,trouser_a,boots_b
+```
+
+The seed generates facial variation independently of the wardrobe. The
+six-value override replaces that variation. It changes the rest mesh of
+the head, including the eye geometry, before skin binding. It does not
+write into the two face words in a save. The viewer already runs the
+18-part articulated body at 83 Hz. `--skeleton` reads the interpolated
+joint frames, while `--debug-bodies` shows the underlying physics. Use
+`--limp` for a passive fall. For clothing, `--outfit` takes precedence
+over the preset's list, while the preset still colours recognised cloth.
+The cuts are from the installed wardrobe. New recipes in `wardrobe.rs`
+must resolve all items and pass `each_preset_fits_without_displacing_a_required_piece`.
+Apply the woven material to fabric only, after the occupancy check; keep
+leather, trims and skin separate. The default has no wardrobe override.
+
 Placed characters take their records' physique; the bodies Exarust makes
 without a record (the player, the duellist, the character view) keep the
 model's body, which every weight at 0 leaves as stored
@@ -700,6 +762,63 @@ exarust --no-gi --no-supersample --size 960x540 --physique 0,1,-1 --screenshot t
 exarust --no-gi --no-supersample --size 960x540 --physique 1,1,1 \
   --outfit leathjac_a,trouser_a,boots_b --screenshot heavy.png character
 ```
+
+### Hair motion
+
+```bash
+exarust character Walk --hair 2 --wardrobe classic --hair-physics on \
+  --hair-stiffness 0.35 --hair-damping 0.8 --hair-drag 0.15 \
+  --hair-gravity 1 --hair-passes 4 --hair-wind 4,0,0
+exarust character Walk --hair 2 --wardrobe classic --hair-physics off
+```
+
+Use the animated character or play view. The static catalogue rejects motion
+flags. With no flags the existing `EXA_HAIR_CLOTH` switch and asset defaults
+apply. Setting a motion option enables the per-character override unless
+`--hair-physics off` is present. The controls affect only the preview or
+player. Extra wind acts independently of scene wind and gravity. It is an
+acceleration, not a meteorological wind speed. The scalp anchors follow the
+head; the degree of freedom increases over the first 6 cm along the mesh.
+Only marked styles with unpinned particles can sway. Use `EXA_DEBUG_CLOTH=1`
+for per-cloth statistics. The appearance row remains independent of motion.
+
+## Human catalogue
+
+With `EXANIMA_DIR` set, a debug build of `exarust`, Python 3.10+ and Pillow,
+run `python3 tools/human_catalogue.py /tmp/opencode/humans` from the repository
+root. `--binary` selects another build, `--font` selects a TTF, and `--resume`
+reuses complete pairs from the same settings, profiles and build. Open the
+resulting `index.html` locally. Keep generated files outside the repository.
+
+The [portable crate](../crates/exa_human/README.md) defines the row format.
+`perfis.json` links each example to its frames and row in `perfis.txt`. Save
+one profile from the gallery to use it in the animated viewer:
+
+```bash
+exarust character Idle --human-profile F046.txt --wardrobe casual
+exarust character Idle --hair 2 --hair-pigment 0.88,0.12,0.03 --wardrobe classic
+exarust character --human-sheet F046.txt --size 560x600
+exarust character --portrait-sheet F046.txt --size 800x424
+exarust character --base-sheet F046.txt --size 560x600
+```
+
+Choose one source: an arena seed, a single portable profile, or a sheet.
+Each sheet reads 1…12 rows. Multiply the width by the number of rows. The
+orthographic body view uses a fixed floor and scale; portraits align on the
+head pivot. `--base-sheet` draws the morph transfer surface as a solid-colour
+mannequin, using position indices and area-weighted normals. It shows build,
+height, sex and age without clothes, hair, face overrides or skin maps.
+`--human-sheet` applies the palette to this same surface. `--portrait-sheet`
+shows the textured face and hair. Animation and outfit choices apply to the
+regular viewer.
+
+The series sample one body slider per row, nine skin palette points and
+five adult age settings with progressively greyer hair. Portraits show
+all 12 cuts plus bald, both finishes on cut 2, sample colours, beard
+options and face shapes. The colour series uses cut 2 and twelve picker
+triples. Try `--hair 2 --hair-colour 0,0,255` for cool black, `12,9,55` for
+coffee and `34,22,0` for dark brown. The middle body repeats as a reference. These
+are visual comparisons; ages have no calibration in years.
 
 ## Surfaces and shadows
 

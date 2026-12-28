@@ -586,6 +586,7 @@ type CasterData<'w, 's> = Query<
         Option<&'static SkinnedMesh>,
         Option<&'static ShadowDither>,
         Option<&'static crate::lights::ShadowCullFront>,
+        Option<&'static Visibility>,
     ),
 >;
 
@@ -673,10 +674,18 @@ fn build_jobs(
                     gated += 1;
                     continue;
                 }
-                let Ok((mesh, at, bias, material, skin, dither, cull_front)) = casters.get(caster)
+                let Ok((mesh, at, bias, material, skin, dither, cull_front, visibility)) =
+                    casters.get(caster)
                 else {
                     continue;
                 };
+                // The linked list can still contain the original body parts
+                // after the dress pass has replaced them with a single skin.
+                // Only honour explicit hiding here: an off-camera room can
+                // still cast shadows into a visible one.
+                if skin.is_some() && visibility == Some(&Visibility::Hidden) {
+                    continue;
+                }
                 let joint_offset = match skin {
                     Some(skin) => {
                         let offset = *posed.entry(caster).or_insert_with(|| {
@@ -1413,6 +1422,22 @@ mod tests {
                 crate::lights::ShadowCullFront,
             ))
             .id();
+        let bind = app
+            .world_mut()
+            .resource_mut::<Assets<SkinnedMeshInverseBindposes>>()
+            .add(SkinnedMeshInverseBindposes::from(vec![Mat4::IDENTITY]));
+        let hidden = app
+            .world_mut()
+            .spawn((
+                Mesh3d::default(),
+                GlobalTransform::default(),
+                Visibility::Hidden,
+                SkinnedMesh {
+                    inverse_bindposes: bind,
+                    joints: vec![plain],
+                },
+            ))
+            .id();
         let all = CasterFaces {
             faces: ALL_FACES,
             centre: Vec3::ZERO,
@@ -1424,7 +1449,11 @@ mod tests {
                 slot: Some(0),
                 radius: 8.0,
             },
-            CubeCasters([(plain, all), (front, all)].into_iter().collect()),
+            CubeCasters(
+                [(plain, all), (front, all), (hidden, all)]
+                    .into_iter()
+                    .collect(),
+            ),
             CubeShadow {
                 slot: Some(0),
                 dirty: ALL_FACES,
@@ -1434,6 +1463,7 @@ mod tests {
         app.update();
         let jobs = app.world().resource::<CubeJobs>();
         assert_eq!(jobs.draws.len(), 12);
+        assert!(jobs.joints.is_empty(), "the replaced body must not cast");
         assert_eq!(jobs.draws.iter().filter(|d| d.cull_front).count(), 6);
         assert!(jobs.draws.iter().all(|d| !d.lid));
     }

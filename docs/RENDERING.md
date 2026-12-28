@@ -439,8 +439,8 @@ pipeline, a uniform branch per material, so no extra draws or pipelines):
   `exa_render::hair_program`). The frame is the program's own: tangent and
   bitangent from the unflipped vertex normal, that normal flipped on every
   back face whether or not the record is two-sided, the normal map's `xy`
-  with `z = √(1 − min(xy·xy, 1))`, no normalisation; the strand frame is the
-  tangent re-orthogonalised against the shaded normal. Each light (colour
+  with `z = √(1 − min(xy·xy, 1))`. Exarust normalises the result and
+  re-orthogonalises the tangent against it. Each light (colour
   `C`, attenuation and shadow included) adds a specular
   `F·C·gh·d·π·(0.1·D(0.8, 0.4r², b·h + 0.05) + 0.3·D(0.8, 0.6r², b·h − 0.05)·MatSpc)`
   with `D(rx, ry, y) = 1/(π·rx·ry·(cos² + sin²·((t·h/rx)² + (y/ry)²))²)`, `cos = n·h`,
@@ -1482,6 +1482,24 @@ word it sets on the character, 0x200 for ancients) **[inf]**.
   its colour from the diffuse map at mip 1.5. Ambient reaches both shares.
   Lit skin is as bright as plain diffuse (1.10, 1.06, 1.02 facing a light),
   with a red glow past the terminator (0.18, 0.11, 0.03 at N·L = 0).
+- **Exarust close-up diffusion:** built-in human skin blends the mip 1.5
+  colour with mip 2.5 by (0.45, 0.14, 0.04). For nearby shadowed point
+  lights, the scattered term also samples visibility up to 4 mm either
+  side of the centre along the light's tangent projection. Red travels
+  furthest. This extra filter fades between 2 and 5 m of view depth. The
+  centre shadow alone modulates direct diffuse and specular. This is a
+  local approximation; it does not measure thickness. The extra radii
+  and weights are visual choices, informed by [GPU Gems 3, chapter 14](https://developer.nvidia.com/gpugems/gpugems3/part-iii-rendering/chapter-14-advanced-techniques-realistic-real-time-skin).
+  The gloss multiplier is 1 on a generated surface map because the
+  composite already applied 0.8. The temporary raw map keeps 0.8.
+- **Skin joins:** the static catalogue uses `merge_dressed` to transform
+  the body into a common frame and smooth compatible coincident normals
+  before generating tangents. The neck, shoulders and waist share a
+  single material and normal field on the assembled skin. The
+  human normal map also has opposing horizontal slopes at the sternum.
+  Exarust tapers this component toward zero within 0.008 of U=0.5 on the
+  front torso (V=0.445…0.635), including the scattered light sample. This
+  filter assumes the installed human UV layout. Colour and UVs are unchanged.
 - There is no light-receive scale, skin cap or exposure adaptation: lit skin
   is limited only by the 8-bit scene clamp.
 
@@ -1495,6 +1513,11 @@ and which normal maps blend over the base map and by how much
 for both sexes, able to show for the feral level alone; a woman of a race
 with only the men's set gets no layers). `look::skin_set` reads the race
 look word, `look::beard_index` and `look::skin_darkening` the record.
+The geometry's four build weights occupy slots 0–3 for both variants.
+`texture_job::skin_weights` also passes them to the female texture bank
+at 6–9, preserving any feral contribution. This is an Exarust mapping:
+without it the female build changed the silhouette while the skin job
+missed its physique layers. The geometry weights are unchanged.
 
 The composite's shaders are reproduced on the CPU in
 `exa_assets::skin_composite`: `chargen_d` multiplies the stored colour texel
@@ -1566,10 +1589,33 @@ feral level lightens the colour, lowers the gloss (0.9 − 0.4·f) and thins
 the strands ((1 − 0.65·f)²); the record's bit `0x10000` leaves the
 specular level unboosted. The original swaps its hair material in only on
 parts whose material word at payload offset `0xC` is over 0.5; the shipped
-hair material (`harhps1`) holds 1.0 there, so every part is tinted. Not
-yet: hair as cloth, the `HarHPC1` texture set bit `0x10000` selects (its
-maps do not ship; `exa_character::look::hair_textures` names both sets),
-and the creation scene's smoothing.
+hair material (`harhps1`) holds 1.0 there, so every part is tinted.
+The two map sets live in `Textures.rpk`. Preview hair uses subdivided
+geometry; long styles follow their cloth pins. Unmodified hair materials
+retain the two highlights described above.
+
+**Exarust character hair.** The catalogue, creator and animated body use
+`tint_hair` to supply a pigment model to the directional and point light
+passes. The material's `subsurface` slot carries absorption (RGB) and the
+share of white fibres (w). Hair does not use skin diffusion. Coverage still
+comes from the original texture and opacity. The RGB absorption convention
+comes from the [Blender Principled Hair manual](https://docs.blender.org/manual/en/latest/render/shader_nodes/shader/hair_principled.html):
+`-ln(max(1 - melanin, 0.0001))` scales the mixture of eumelanin and
+pheomelanin. The mapping from the three existing picker bytes is an
+artistic choice. It preserves saved values and the separate beard overlay.
+
+The shader approximates the R, TT and TRT paths described in
+[PBRT §9.9](https://www.pbr-book.org/4ed/Reflection_Models/Scattering_from_Hair)
+and [Chiang et al. (2016)](https://doi.org/10.1111/cgf.12830). The neutral
+cuticle reflection uses Schlick Fresnel for IOR 1.55. The transmitted and
+internally reflected lobes use Beer–Lambert attenuation for one and two
+traversals. They have separate longitudinal widths and offsets for a 2.5°
+cuticle tilt. The V direction follows the locks: in both installed 1024²
+diffuse maps the mean adjacent texel difference is larger across U than V.
+Filtered texture detail varies absorption and roughness. The angular widths,
+average path, broad inter-fibre return and light gains approximate a bundle
+on the existing meshes. There is no per-strand path tracing or measured
+pigment calibration. The environment reflection stays neutral.
 
 ### Grass
 

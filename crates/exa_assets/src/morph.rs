@@ -29,6 +29,7 @@ use exa_formats::rfc::{NodeBody, Scene};
 use exa_formats::rsq::bone_index;
 use exa_rpk::PackKind;
 
+use crate::face::FaceShape;
 use crate::model::{Model, ModelJob, ModelLoader, is_body_model};
 use crate::skin::VertexSkin;
 
@@ -42,6 +43,7 @@ const PARTS: u16 = 18;
 pub struct BodyMorph {
     pub stem: String,
     pub physique: Physique,
+    pub face: FaceShape,
 }
 
 impl BodyMorph {
@@ -49,7 +51,11 @@ impl BodyMorph {
     pub fn of_model(model: &str, physique: Physique) -> Self {
         let lower = model.to_ascii_lowercase();
         let stem = lower.strip_suffix("base.rfc").unwrap_or(&lower).to_string();
-        Self { stem, physique }
+        Self {
+            stem,
+            physique,
+            face: FaceShape::default(),
+        }
     }
 
     /// The cache key of the variants it makes: the stem and the physique's
@@ -108,6 +114,7 @@ pub(crate) struct JobMorph {
     /// given the body's skin ([`morph::BODY_SKIN`]) and keeps its shape, as
     /// the original transfers every garment whatever the physique.
     shape: bool,
+    face: FaceShape,
     body: Arc<MorphBody>,
     frames: Arc<HashMap<u16, Frame>>,
     pub(crate) parts_key: String,
@@ -159,6 +166,7 @@ impl JobMorph {
         if self.shape {
             morph::morph_scene(scene, parts, &self.weights);
         }
+        crate::face::apply(self.face, scene);
     }
 
     pub(crate) fn built(self, parts: Arc<Vec<Option<PartMorph>>>) -> BuiltMorph {
@@ -279,13 +287,29 @@ impl ModelLoader<'_> {
         let body = self.morph_body(&morph.stem)?;
         let weights = morph.physique.weights(body.set.targets.len());
         let shape = morph::morphs(&weights);
-        if !shape && (pack != PackKind::Characters || body.skin.is_none()) {
+        let face =
+            if pack == PackKind::Resource && entry.eq_ignore_ascii_case(crate::model::BODY_MODEL) {
+                morph.face
+            } else {
+                FaceShape::default()
+            };
+        if !shape
+            && face == FaceShape::default()
+            && (pack != PackKind::Characters || body.skin.is_none())
+        {
             return None;
         }
         let frames = self.bone_frames(&morph.stem);
         let parts_key = format!("{}#{}", morph.stem, model_key(pack, entry));
         let parts = self.cache.morph.parts.get(&parts_key).cloned();
-        let key = if shape {
+        let key = if face != FaceShape::default() {
+            format!(
+                "{}#{}#face{:?}",
+                model_key(pack, entry),
+                morph.key(),
+                face.key()
+            )
+        } else if shape {
             format!("{}#{}", model_key(pack, entry), morph.key())
         } else {
             format!("{}#{}", model_key(pack, entry), morph.stem)
@@ -294,6 +318,7 @@ impl ModelLoader<'_> {
             key,
             weights,
             shape,
+            face,
             body,
             frames,
             parts_key,
@@ -474,6 +499,37 @@ mod tests {
             .morphed_model(PackKind::Resource, BODY_MODEL, Some(&neutral))
             .unwrap();
         assert!(Arc::ptr_eq(&base, &same));
+        let face = BodyMorph {
+            face: FaceShape::seeded(407),
+            ..neutral.clone()
+        };
+        let variant = loader
+            .morphed_model(PackKind::Resource, BODY_MODEL, Some(&face))
+            .unwrap();
+        assert!(!Arc::ptr_eq(&base, &variant));
+        assert!(Arc::ptr_eq(
+            &variant,
+            &loader
+                .morphed_model(PackKind::Resource, BODY_MODEL, Some(&face))
+                .unwrap()
+        ));
+        assert_eq!(
+            loader.morphed_key(PackKind::Characters, "shirt_b", Some(&face)),
+            loader.morphed_key(PackKind::Characters, "shirt_b", Some(&neutral))
+        );
+        let head_positions = |body: &Model| {
+            let head = body.nodes.iter().find(|n| n.name == "10Head").unwrap();
+            loader
+                .meshes
+                .get(&head.parts[0].0)
+                .unwrap()
+                .attribute(Mesh::ATTRIBUTE_POSITION)
+                .unwrap()
+                .as_float3()
+                .unwrap()
+                .to_vec()
+        };
+        assert_ne!(head_positions(&base), head_positions(&variant));
         let short = BodyMorph::of_model(
             BODY_MODEL,
             Physique {

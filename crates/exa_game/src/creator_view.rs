@@ -11,7 +11,7 @@
 //! creator's painter clears the canvas over the viewport so the view shows
 //! through. The figure is the record's body: its race's model morphed by
 //! the record's physique, its skin look and generated skin maps, its hair
-//! and the underwear the creator dresses it in, idling and turning toward
+//! and the garments it wears, idling and turning toward
 //! the pointer ([`crate::char_view`]). A change of the record rebuilds the
 //! figure once the creator's regeneration rule lets it
 //! ([`crate::creator_screen::Creator::take_regeneration`]).
@@ -21,8 +21,7 @@
 //! light stands in.
 //!
 //! Guesses: the field of view is taken as vertical, as the doll's; the
-//! view's fog (400, 0.34) and the preview's mesh smoothing of the hair are
-//! not applied.
+//! view's fog (400, 0.34) is not applied.
 
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::RenderLayers;
@@ -300,35 +299,20 @@ pub(crate) fn build_figure(
     let Some(scene) = view.scene.as_mut() else {
         return;
     };
-    // The hub loadout preview's record wears its kit: its worn items as
-    // the figure's outfit.
-    let mut outfit = None;
-    let (regenerate, record) = match screen.preview_record() {
-        Some((regenerate, record)) => (regenerate, record.clone()),
+    let (regenerate, record, loadout) = match screen.preview_record() {
+        Some((regenerate, record)) => (regenerate, record, false),
         None => {
             let Some(kit) = kit.as_deref() else {
                 return;
             };
-            let Some(record) = kit.record.clone() else {
+            let Some(record) = kit.record.as_ref() else {
                 return;
             };
             let changed = scene.kit_revision != kit.revision;
             scene.kit_revision = kit.revision;
-            if let Some(items) = items.as_deref_mut() {
-                items.ensure(game.as_deref());
-                outfit = Some(exa_character::Outfit(
-                    record
-                        .worn
-                        .iter()
-                        .filter_map(|worn| items.get(worn.id))
-                        .filter_map(crate::doll_view::garment_of)
-                        .collect(),
-                ));
-            }
-            (changed, record)
+            (changed, record, true)
         }
     };
-    let record = &record;
     let rebuild = scene.figure.is_none() || regenerate;
     if !rebuild && scene.floor_tried {
         return;
@@ -368,16 +352,22 @@ pub(crate) fn build_figure(
     // hair rebuild keeps the figure; the whole rebuild builds it again in
     // the pose it stood in.
     let change = match (&scene.built, scene.figure) {
-        (Some(built), Some(_)) if outfit.is_none() => {
-            exa_character::rebuild::preview_change(built, record)
-        }
+        (Some(built), Some(_)) if !loadout => exa_character::rebuild::preview_change(built, record),
         _ => exa_character::rebuild::PreviewChange {
             rebuild: true,
             ..Default::default()
         },
     };
     if let Some(figure) = scene.figure.filter(|_| !change.rebuild) {
-        renew_in_place(&mut commands, &game, record, figure, change, &figures);
+        renew_in_place(
+            &mut commands,
+            &game,
+            record,
+            figure,
+            change,
+            &figures,
+            loader.cache.textures.settings().texture_detail,
+        );
         scene.built = Some(record.clone());
         return;
     }
@@ -404,13 +394,18 @@ pub(crate) fn build_figure(
             e.insert(turn);
         }
     }
-    if let (Some(figure), Some(outfit)) = (scene.figure, outfit) {
-        info!(
-            "loadout preview: {} (race {}) wears {} garments, figure {figure:?}",
-            record.name,
-            record.race,
-            outfit.0.len()
-        );
+    if let (Some(figure), Some(items)) = (scene.figure, items.as_deref_mut()) {
+        items.ensure(Some(&game));
+        let look = exa_world::record_look(record, |id| items.get(id));
+        let outfit = exa_character::Outfit::from_worn(&look.worn);
+        if loadout {
+            info!(
+                "loadout preview: {} (race {}) wears {} garments, figure {figure:?}",
+                record.name,
+                record.race,
+                outfit.0.len()
+            );
+        }
         commands.entity(figure).insert(outfit);
     }
 }
@@ -479,6 +474,7 @@ fn renew_in_place(
     figure: Entity,
     change: exa_character::rebuild::PreviewChange,
     figures: &FigureState,
+    texture_detail: u32,
 ) {
     let race = race_of(game, record);
     let look_word = race.as_ref().map_or(0, |r| r.look);
@@ -487,14 +483,14 @@ fn renew_in_place(
             .as_ref()
             .map_or_else(|| model::BODY_MODEL.to_string(), |r| r.model());
         let physique = exa_formats::morph::Physique::of_record(record);
-        let (look, job) = crate::scene_bodies::character_retexture(
+        let (look, job) = crate::scene_bodies::character_skin_at(
+            texture_detail,
             &game.0,
             &model_name,
             record,
             look_word,
             &physique,
             record.id ^ FIGURE_SEED,
-            &[],
         );
         let mut e = commands.entity(figure);
         e.insert(look);
@@ -556,7 +552,8 @@ pub fn spawn_figure(
         exa_formats::morph::Physique::of_record(record),
     );
     let body = loader.morphed_model(PackKind::Resource, &model_name, Some(&morph))?;
-    let (look, job) = crate::scene_bodies::character_skin(
+    let (look, job) = crate::scene_bodies::character_skin_at(
+        loader.cache.textures.settings().texture_detail,
         &game.0,
         &model_name,
         record,
@@ -577,6 +574,7 @@ pub fn spawn_figure(
         morph,
         look,
         hair_of(record, race),
+        exa_character::hair::PreviewHair,
         crate::char_view::PreviewTurn::default(),
     ));
     if let Some(job) = job {

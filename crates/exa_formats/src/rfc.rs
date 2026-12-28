@@ -2459,7 +2459,11 @@ fn smooth_normals(
                 positions[corners[NEXT[corner]]],
                 positions[corners[PREV[corner]]],
             );
-            let weight = corner_angle_weight(sub(next, here), sub(prev, here));
+            // The cutoff is a product of two squared lengths in cm⁴. Mesh
+            // positions are already metres: using that cutoff directly
+            // loses the normals of small triangles around eyes and lips.
+            let cm = |p| sub(p, here).map(|v| v * (1.0 / CENTIMETRES_TO_METRES));
+            let weight = corner_angle_weight(cm(next), cm(prev));
             let target = if flagged {
                 &mut fallback[key]
             } else {
@@ -3910,6 +3914,15 @@ mod tests {
         };
         quad.recompute_flat_normals();
         assert!(quad.normals.iter().all(|n| near(*n, [0.0, 1.0, 0.0])));
+    }
+
+    #[test]
+    fn millimetre_faces_keep_their_normal_in_metre_space() {
+        let points = [[0.0; 3], [0.002, 0.0, 0.0], [0.0, 0.003, 0.0]];
+        let indices = [0, 1, 2];
+        for n in smooth_normals(&points, &indices, &indices, &indices, None) {
+            assert!(n[2] > 0.999, "{n:?}");
+        }
     }
 
     #[test]

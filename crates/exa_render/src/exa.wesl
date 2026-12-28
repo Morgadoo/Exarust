@@ -11,12 +11,12 @@ import bevy_pbr::render::{
     clustered_forward as clustering,
 };
 import exa_render::shading::{
-    Surface, Lit, Taps, taps, gi_mean, lit_by, light_shadow, light_shadow_fast, fast_taps, sun_shadow, light, light_fast, light_translucent, light_skin, schlick, view_depth, vertical_shaping, falloff,
+    Surface, Lit, Taps, taps, gi_mean, lit_by, light_shadow, light_shadow_fast, has_cached_shadow, fast_taps, sun_shadow, light, light_fast, light_translucent, light_skin, schlick, view_depth, vertical_shaping, falloff,
     gi_frame, gi_tap, gi_slot_tagged, gi_ambient, gi_ambient_outdoor, GI_NO_BLOCK,
     REFLECTION_STRENGTH, AMBIENT_W_OUTDOOR, ENVIRONMENT_FALLBACK, AMBIENT_SCALE, SUN_LUX,
 };
 import exa_render::hair::{
-    light_hair, hair_rim_colour, hair_ambient_weight, hair_reflection_dir, hair_reflection_weight,
+    light_hair, hair_rim_colour, hair_ambient_weight, hair_reflection_dir, hair_reflection_weight, strand_tangent, strand_alpha, fibre_light, fibre_fresnel,
 };
 import exa_render::shadesmk::{smoke_offset, smoke_alpha};
 
@@ -180,6 +180,9 @@ const TRANSLUCENT: u32 = 1024u;
 // `flags2`: the original's refraction (`Mat.Refract` in its PBR program,
 // `exa_render::refraction`).
 const REFRACTION: u32 = 2048u;
+const HUMAN_SKIN: u32 = 8192u;
+const WOVEN: u32 = 16384u;
+const PIGMENT_HAIR: u32 = 65536u;
 
 // The material's opacity (`MatDif.a`): the cut-away fade's own while the
 // mesh fades, as the original's faded pass writes it for the draw.
@@ -303,6 +306,19 @@ fn has(bit: u32) -> bool {
     return (material.flags & bit) != 0u;
 }
 
+// Approximate the spread of incident light under human skin at close
+// range. Adjacent receivers lie on the local tangent plane; keep the
+// centre sample for the sharp surface and move only the scattered share.
+fn skin_irradiance(id: u32, p: vec3<f32>, n: vec3<f32>, l: vec3<f32>, disc: Taps,
+                   tag: u32, visibility: f32, depth: f32) -> vec3<f32> {
+    let axis = l - n * dot(n,l);
+    let spread = axis * (0.004 / sqrt(max(dot(axis, axis), 0.0625)));
+    let plus = light_shadow(id, p + spread, n, disc, tag, true);
+    let minus = light_shadow(id, p - spread, n, disc, tag, true);
+    let weight = vec3(0.48, 0.22, 0.09) * (1.0 - smoothstep(2.0, 5.0, depth));
+    return mix(vec3(visibility), vec3((plus + minus) * 0.5), weight);
+}
+
 // The sRGB curve's decoding, per channel.
 fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
     let lo = c / 12.92;
@@ -409,7 +425,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         return out;
     }
     let p = in.world_position.xyz;
-    let v = normalize(view_bindings::view.world_position.xyz - p);
+    // On an orthographic sheet the view rays are parallel across all pairs.
+    let ortho = view_bindings::view.clip_from_view[3].w == 1.0;
+    let v = select(normalize(view_bindings::view.world_position.xyz - p), view_bindings::view.world_from_view[2].xyz, ortho);
     // Parallax: the view in tangent space shifts the texture coordinates
     // by the height map, in four accumulating steps; every map then reads
     // at the shifted coordinates.
@@ -462,8 +480,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         } else if has(SUBSURFACE) {
             cut = material.diffuse.a * dif_tex.a;
         } else if has(HAIR) && !has(SPECULAR_MAP) {
-            let e = material.emissive.a;
-            cut = (dif_tex.a - 1.0 + e) / e;
+            cut = strand_alpha(dif_tex.a, material.emissive.a);
         }
         if cut < edge {
             discard;
@@ -515,6 +532,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 
     // Skin: the light scattered under it reads a blurred normal.
     let skin = has(SUBSURFACE);
+    let human = skin && (material.flags2 & HUMAN_SKIN) != 0u;
+    let hair = has(HAIR);
+    let fibres = hair && (material.flags2 & PIGMENT_HAIR) != 0u;
     let blur = material.subsurface.w;
     let geom = ns;
     // The grass program builds its normal itself and never flips it on a
@@ -527,18 +547,24 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     var n = geom;
     var sn = geom;
 @if(VERTEX_TANGENTS) {
-    if has(NORMAL_MAP) {
+    if has(NORMAL_MAP) && !hair {
         let t = normalize(in.world_tangent.xyz - geom * dot(in.world_tangent.xyz, geom));
         let b = cross(geom, t) * in.world_tangent.w;
         // The original's bitangent runs along −v of the stored UVs, as
         // Bevy's (its MikkTSpace sign is flipped), so green maps as stored.
-        let xy = textureSample(normal_map, normal_sampler, uv).rg * 2.0 - 1.0;
+        // On the human torso the two sides of the relief meet at u=.5.
+        // Ease the opposing horizontal slopes through zero at the centre
+        // of the sternum and abdomen. Keep the vertical detail and albedo.
+        let midline = select(0.0, (1.0 - smoothstep(0.0, 0.008, abs(uv.x - 0.5)))
+            * smoothstep(0.445, 0.465, uv.y) * (1.0 - smoothstep(0.61, 0.635, uv.y)), human);
+        let slope = vec2(1.0 - midline, 1.0);
+        let xy = (textureSample(normal_map, normal_sampler, uv).rg * 2.0 - 1.0) * slope;
         let z = sqrt(max(1.0 - dot(xy, xy), 0.0));
         // A two-sided back face flips only the map's z, not the tangent
         // frame, as the original's normal include does.
         n = normalize(t * xy.x + b * xy.y + geom * select(z, -z, back_face));
         if skin {
-            let bxy = textureSampleLevel(normal_map, normal_sampler, uv, blur).rg * 2.0 - 1.0;
+            let bxy = (textureSampleLevel(normal_map, normal_sampler, uv, blur).rg * 2.0 - 1.0) * slope;
             let bz = sqrt(max(1.0 - dot(bxy, bxy), 0.0));
             sn = normalize(t * bxy.x + b * bxy.y + geom * select(bz, -bz, back_face));
         } else {
@@ -557,26 +583,26 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 }
     // The hair program builds its own frame: the tangent and bitangent from
     // the unflipped vertex normal, the vertex normal flipped on every back
-    // face (two-sided bit or not), the map's z as stored and no
-    // normalisation; then the strand frame around the shaded normal.
-    let hair = has(HAIR);
+    // face. Restore a unit strand frame even for compressed normals
+    // outside the unit disc or an interpolated tangent sign near zero.
     var strand_t = vec3(1.0, 0.0, 0.0);
     var strand_b = vec3(0.0, 1.0, 0.0);
 @if(VERTEX_TANGENTS) {
     if hair {
         let wt = in.world_tangent;
-        let t0 = normalize(wt.xyz - geom * dot(geom, wt.xyz));
-        let b0 = cross(geom, t0) * wt.w;
+        let t0 = strand_tangent(geom, wt.xyz);
+        let handedness = select(-1.0, 1.0, wt.w >= 0.0);
+        let b0 = cross(geom, t0) * handedness;
         let s_nrm = select(-geom, geom, is_front);
         var xyz = vec3(0.0, 0.0, 1.0);
         if has(NORMAL_MAP) {
             let xy = textureSample(normal_map, normal_sampler, uv).rg * 2.0 - 1.0;
             xyz = vec3(xy, sqrt(1.0 - min(dot(xy, xy), 1.0)));
         }
-        n = t0 * xyz.x + b0 * xyz.y + s_nrm * xyz.z;
+        n = normalize(t0 * xyz.x + b0 * xyz.y + s_nrm * xyz.z);
         sn = n;
-        strand_t = normalize(wt.xyz - n * dot(n, wt.xyz));
-        strand_b = cross(n, strand_t) * wt.w;
+        strand_t = strand_tangent(n, t0);
+        strand_b = cross(n, strand_t) * handedness;
     }
 }
 @else {
@@ -636,7 +662,14 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     var scatter_col = material.diffuse.rgb;
     if skin && has(DIFFUSE_MAP) {
         let blurred = textureSampleLevel(diffuse_map, diffuse_sampler, uv, SCATTER_COLOUR_LOD);
-        scatter_col *= select(blurred.rgb, blurred.rrr, has(GREY_DIFFUSE));
+        var scattered = select(blurred.rgb, blurred.rrr, has(GREY_DIFFUSE));
+        if human {
+            // A second diffusion radius for the longer travel of red light.
+            // Limit the broad term to reduce colour bleeding across UV islands.
+            let wide = textureSampleLevel(diffuse_map, diffuse_sampler, uv, SCATTER_COLOUR_LOD + 1.0).rgb;
+            scattered = mix(scattered, wide, vec3(0.45, 0.14, 0.04));
+        }
+        scatter_col *= scattered;
     }
     // A map tinted in sRGB space (a character's skin, which the original
     // bakes from undecoded texels and reads back as sRGB): decode the
@@ -675,6 +708,17 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     }
     if has(GLOSS_MAP) && !has(SPECULAR_MAP) {
         s.rough = 1.0 - material.specular.w * textureSample(gloss_map, gloss_sampler, uv).r;
+    }
+    if (material.flags2 & WOVEN) != 0u {
+        // Keep the source folds, seams and button relief. Replace the dye
+        // and fade the diagonal twill as a thread falls below a pixel.
+        let phase = dot(uv, vec2(256.0, -128.0));
+        let detail = 1.0 - smoothstep(0.15, 0.5, fwidth(phase));
+        let weave = 1.0 + detail * 0.065 * cos(6.2831853 * phase);
+        let grain = dot(dif_tex.rgb, vec3(0.2126, 0.7152, 0.0722));
+        dif_col = material.diffuse.rgb * (0.32 + min(sqrt(max(grain, 0.0)) * 1.9, 0.95)) * weave;
+        s.rough = max(0.73, s.rough);
+        s.f0 = vec3(0.035);
     }
     // The grass program's roughness comes from the diffuse map's colour:
     // a = clamp(1 − 3·(g − 0.8·r), 0.01, 0.99), roughness a² (its `Gloss`),
@@ -757,6 +801,13 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     }
 }
     s.rough = clamp(s.rough, 0.02, 1.0);
+    if hair {
+        // Broaden sub-pixel highlights as the strand direction changes
+        // across a pixel. Both lobes keep their own shift and tint.
+        let spread = fwidth(strand_b);
+        let variance = min(0.055, dot(spread, spread) * 0.08);
+        s.rough = min(1.0, sqrt(s.rough * s.rough + variance));
+    }
     // The skin program sets the fragment's alpha to the material opacity at
     // the end, ignoring the diffuse map's alpha.
     if skin {
@@ -769,14 +820,25 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         if has(SPECULAR_MAP) {
             alpha = 1.0;
         } else if has(DIFFUSE_MAP) {
-            let e = material.emissive.a;
-            alpha = (dif_tex.a - 1.0 + e) / e;
+            alpha = strand_alpha(dif_tex.a, material.emissive.a);
         } else if has(OPACITY_MAP) {
             alpha = material_alpha() * opacity;
         } else {
             alpha = material_alpha();
         }
         alpha *= material_alpha();
+    }
+    var pigment = material.subsurface;
+    var fibre_albedo = material.diffuse.rgb;
+    var fibre_detail = 1.0;
+    if fibres {
+        // The card's greyscale detail varies across locks, with mip filtering
+        // at distance. Keep coverage independent of absorption and roughness.
+        let grain = clamp(dot(dif_tex.rgb, vec3(0.2126, 0.7152, 0.0722)) * 3.5, 0.0, 1.0);
+        fibre_detail = 0.54 + 0.62 * grain;
+        pigment = vec4(pigment.rgb * (1.17 - 0.29 * grain), pigment.a);
+        fibre_albedo = mix(exp(-pigment.rgb * 3.65), vec3(1.0), pigment.a) * 0.24 * fibre_detail;
+        s.rough = clamp(s.rough * (1.08 - 0.16 * grain), 0.21, 0.9);
     }
     var rim = vec3(0.0);
     if hair {
@@ -804,7 +866,6 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let tag = mesh[in.instance_index].tag;
     // Point lights in this fragment's cluster.
     let view_z = view_depth(in.world_position);
-    let ortho = view_bindings::view.clip_from_view[3].w == 1.0;
     let cluster = clustering::view_fragment_cluster_index(in.position.xy, view_z, ortho);
     let ranges = clustering::unpack_clusterable_object_index_ranges(cluster);
     for (var i = ranges.first_point_light_index_offset; i < ranges.first_spot_light_index_offset; i++) {
@@ -832,12 +893,20 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             }
             shadow = light_shadow_fast(id, p, 1.0 - ndl, disc, tag, receiver);
         } else {
-            shadow = light_shadow(id, p, n, disc, tag, receiver);
+            // Pore and strand normals should not displace a shadow receiver.
+            let bias_n = select(n, shadow_normal, human || hair);
+            shadow = light_shadow(id, p, bias_n, disc, tag, receiver);
         }
         if self_shadowed {
             shadow *= displacement_shadow(uv, l, ax, ay, shadow_normal, h0);
         }
         let colour = (*lt).color_inverse_square_range.rgb * atn * shadow;
+        if fibres {
+            let lit = fibre_light(n, v, strand_b, l, colour, s.rough, pigment, fibre_albedo);
+            diffuse += lit.diffuse;
+            specular += lit.specular;
+            continue;
+        }
         if hair {
             let lit = light_hair(n, v, strand_t, strand_b, l, colour, s.rough, s.ndv, material.diffuse.rgb, material.specular.rgb, rim);
             diffuse += lit.diffuse;
@@ -845,10 +914,16 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             continue;
         }
         if skin {
-            let lit = light_skin(s, sn, blur, l, colour);
-            diffuse += lit.diffuse;
-            scatter += lit.scatter;
-            specular += lit.specular;
+            let incoming = (*lt).color_inverse_square_range.rgb * atn;
+            let lit = light_skin(s, sn, blur, l, incoming);
+            var visibility = vec3(shadow);
+            if human && receiver && !self_shadowed && dot(sn, l) > -0.6 &&
+                abs(view_z) < 5.0 && has_cached_shadow(id) {
+                visibility = skin_irradiance(id, p, shadow_normal, l, disc, tag, shadow, abs(view_z));
+            }
+            diffuse += lit.diffuse * shadow;
+            scatter += lit.scatter * visibility;
+            specular += lit.specular * shadow;
             continue;
         }
         if translucent {
@@ -878,6 +953,12 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             shadow *= displacement_shadow(uv, (*sun).direction_to_light, ax, ay, shadow_normal, h0);
         }
         let colour = (*sun).color.rgb / SUN_LUX * shadow;
+        if fibres {
+            let lit = fibre_light(n, v, strand_b, (*sun).direction_to_light, colour, s.rough, pigment, fibre_albedo);
+            diffuse += lit.diffuse;
+            specular += lit.specular;
+            continue;
+        }
         if hair {
             let lit = light_hair(n, v, strand_t, strand_b, (*sun).direction_to_light, colour, s.rough, s.ndv, material.diffuse.rgb, material.specular.rgb, rim);
             diffuse += lit.diffuse;
@@ -991,7 +1072,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // colour only under blood, the reflection about the normal bent across
     // the strands, the emissive as is.
     if hair {
-        var c = diffuse + ambient * hair_ambient_weight(v, n) * material.diffuse.rgb;
+        var c = diffuse + ambient * hair_ambient_weight(v, n) * fibre_albedo;
         if has(BLOOD_HAIR) {
             c *= blood_mul * hair_dif;
         }
@@ -1003,12 +1084,19 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             if has(ENVIRONMENT) {
                 let rd = hair_reflection_dir(v, n, strand_b);
                 let m = textureSampleLevel(environment_map, environment_sampler, rd, max(s.rough - 0.05, 0.0) * 8.0).rgb;
-                spc += m * gi_light * (vec3(1.0) + material.specular.rgb) * ambient_w * hair_share * hair_reflection_weight(s.ndv);
+                let weight = select((vec3(1.0) + material.specular.rgb) * hair_reflection_weight(s.ndv),
+                    vec3(fibre_fresnel(s.ndv) * 0.35), fibres);
+                spc += m * gi_light * ambient_w * hair_share * weight;
             }
             if has(SPECULAR_MAP) {
                 spc *= cavity;
             }
-            c += spc;
+            // Unresolved cuticle reflections under the diffuse sky keep
+            // strongly absorbing bundles legible outside the direct glint.
+            if fibres {
+                spc += ambient * fibre_fresnel(s.ndv) * 0.45;
+            }
+            c += spc * fibre_detail;
         }
         var he = material.emissive.rgb;
         if has(EMISSIVE_MAP) {

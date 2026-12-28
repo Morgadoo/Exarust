@@ -105,6 +105,22 @@ fn the_underwear_goes_on_a_bare_human_only() {
 }
 
 #[test]
+fn dressing_resolves_layers_duplicates_and_locks_in_order() {
+    let mut locked = item(4, 0x100);
+    locked.equip_lock = 51;
+    let all = [item(1, 1), item(2, 2), item(3, 1), locked, item(5, 0x101)];
+    let find = |id| all.iter().find(|i| i.id == id);
+    let mut data = CharacterData::new();
+    for id in [1, 2, 3, 4] {
+        assert!(data.wear_garment(ItemRef::new(id, 12), find));
+    }
+    for id in [3, 5, 999] {
+        assert!(!data.wear_garment(ItemRef::new(id, 0), find));
+    }
+    assert_eq!(data.worn, [2, 3, 4].map(|id| ItemRef::new(id, 12)));
+}
+
+#[test]
 fn overlapping_items_come_off_on_an_equip() {
     let trousers = item(35, 0x03);
     let shirt = item(144, 0x03_0000);

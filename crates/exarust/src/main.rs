@@ -57,6 +57,28 @@
 //!          --race <n>                 character view: the body of race n (a character record's race byte)
 //!          --physique x,y[,h,a,f,w]   character view and the player: the body (and its apparel) morphed by this
 //!                                     physique (two physique values, height, age, feral level, female if w ≠ 0)
+//!          --gender male|female       appearance overrides for character and play
+//!          --human-seed n             character view: reproducible human and fitted outfit
+//!          --human-profile file       character view: one portable v1 profile, optional outfit
+//!          --hair-pigment m,r,w       melanin, redness and white fibre share, each 0..1
+//!          --hair-physics on|off      simulate marked hair or attach it rigidly
+//!          --hair-stiffness v         return to the original style, 0..1
+//!          --hair-damping v           velocity loss over one second, 0..1
+//!          --hair-drag v              follow the locks' mean velocity, 0..1
+//!          --hair-gravity v           gravity multiplier, 0..2
+//!          --hair-passes n            solver iterations, 1..8
+//!          --hair-wind x,y,z          extra acceleration in world m/s², each -20..20
+//!          --human-sheet file         character view: 1..12 adult v1 rows, flat palette on fitting mesh
+//!          --portrait-sheet file      the same profiles, framed on the head
+//!          --base-sheet file          untextured fitting surface, front and side
+//!          --face j,c,n,e,l,h         jaw, cheeks, nose, eye spacing, lips, chin (0..1)
+//!          --wardrobe <style>         casual, workwear or classic
+//!          --skeleton                 show the simulated bone hierarchy
+//!          --body-fat v --muscle v    visual build axes, each 0..1
+//!          --height v --age v         short to tall, young to old, each 0..1
+//!          --skin-tone u,v            the two skin picker coordinates, each 0..1
+//!          --hair n --hair-colour h,s,v   0 bald, 1-based style; picker bytes 0..255
+//!          --hair-type straight|wavy  strand texture set; --beard 0..6 selects facial hair
 //!          --shove <frame>            a body blow to every simulated character body at that frame after loading
 //!          --shove-props <frame>      play mode: a blow to every prop body within 3 m of the player at that frame
 //!                                     after loading, away from the player and up; logs how far each moved once
@@ -355,6 +377,8 @@ mod frame_loop;
 mod grid;
 #[cfg(test)]
 mod headless_trace_test;
+mod human;
+mod human_sheet;
 mod map_panel;
 mod message_box;
 mod offscreen;
@@ -464,6 +488,7 @@ pub struct Options {
     /// Character view and the player: the physique the body (and its
     /// apparel) is morphed by; none leaves it as its model stores it.
     pub physique: Option<exa_formats::morph::Physique>,
+    pub(crate) appearance: human::Appearance,
     /// Deal every simulated character body a blow at this frame.
     pub shove: Option<u32>,
     /// Deal every prop body near the player a blow at this frame.
@@ -516,6 +541,8 @@ pub struct Options {
     pub trace_all: bool,
     /// Start with the body overlay shown.
     pub debug_bodies: bool,
+    pub skeleton: bool,
+    pub(crate) human_sheet: Option<human_sheet::Sheet>,
     /// Start with the navigation grid drawn.
     pub debug_nav: bool,
     /// Play mode: the player carries no torch (Exarust's debug option).
@@ -1176,6 +1203,17 @@ fn parse_command_line(all: Vec<String>) -> Result<(Options, View, Option<PathBuf
             }
             "--fov" => options.fov = args.next().and_then(|v| v.parse().ok()),
             "--race" => options.race = args.next().and_then(|v| v.parse().ok()),
+            "--face" | "--wardrobe" | "--human-seed" | "--gender" | "--body-fat" | "--muscle"
+            | "--height" | "--age" | "--skin-tone" | "--hair" | "--hair-colour" | "--hair-type"
+            | "--beard" | "--hair-pigment" | "--hair-physics" | "--hair-stiffness"
+            | "--hair-damping" | "--hair-drag" | "--hair-gravity" | "--hair-passes"
+            | "--hair-wind" => {
+                let value = args.next().unwrap_or_default();
+                if let Err(expected) = options.appearance.set(&a, &value) {
+                    eprintln!("{a}: expected {expected}, got {value:?}");
+                    return Err(AppExit::from_code(2));
+                }
+            }
             "--physique" => {
                 let text = args.next().unwrap_or_default();
                 match exa_assets::morph::parse_physique(&text) {
@@ -1282,6 +1320,31 @@ fn parse_command_line(all: Vec<String>) -> Result<(Options, View, Option<PathBuf
             "--trace" => options.trace = args.next().map(PathBuf::from),
             "--trace-all" => options.trace_all = true,
             "--debug-bodies" => options.debug_bodies = true,
+            "--skeleton" => options.skeleton = true,
+            "--human-profile" => {
+                let path = args.next().unwrap_or_default();
+                let row = std::fs::read_to_string(&path).map_err(|why| {
+                    eprintln!("{a}: {path}: {why}");
+                    AppExit::from_code(2)
+                })?;
+                options.appearance.profile = Some(human::profile_row(&row).map_err(|why| {
+                    eprintln!("{a}: {path}: {why}");
+                    AppExit::from_code(2)
+                })?);
+            }
+            "--human-sheet" | "--portrait-sheet" | "--base-sheet" => {
+                let path = args.next().unwrap_or_default();
+                let mode = match a.as_str() {
+                    "--portrait-sheet" => human_sheet::Mode::Portrait,
+                    "--base-sheet" => human_sheet::Mode::Base,
+                    _ => human_sheet::Mode::Body,
+                };
+                options.human_sheet =
+                    Some(human_sheet::Sheet::load(&path, mode).map_err(|why| {
+                        eprintln!("{a}: {why}");
+                        AppExit::from_code(2)
+                    })?);
+            }
             "--debug-nav" => options.debug_nav = true,
             "--no-torch" => options.no_torch = true,
             "--flame-sword" => {
@@ -2023,6 +2086,26 @@ fn parse_command_line(all: Vec<String>) -> Result<(Options, View, Option<PathBuf
         [] => View::Texture("humandiff".into()),
         _ => return Err(usage()),
     };
+    let sources = [
+        options.human_sheet.is_some(),
+        options.appearance.profile.is_some(),
+        options.appearance.seed.is_some(),
+    ];
+    if options.appearance.motion.is_some()
+        && (options.human_sheet.is_some()
+            || !matches!(view, View::Character { .. } | View::Play(_)))
+    {
+        eprintln!("hair motion requires an animated character or play view");
+        return Err(AppExit::from_code(2));
+    }
+    if sources.contains(&true)
+        && (sources.iter().filter(|&&set| set).count() > 1
+            || !matches!(view, View::Character { .. })
+            || options.race.unwrap_or(0) != exa_character::HUMAN)
+    {
+        eprintln!("choose one seed, profile or sheet in the human character view");
+        return Err(AppExit::from_code(2));
+    }
     Ok((options, view, game_dir))
 }
 

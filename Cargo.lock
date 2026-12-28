@@ -2445,6 +2445,7 @@ version = "0.0.1"
 dependencies = [
  "bevy",
  "exa_formats",
+ "exa_human",
  "exa_physics",
  "exa_render",
  "exa_rpk",
@@ -2470,6 +2471,7 @@ dependencies = [
  "exa_assets",
  "exa_combat",
  "exa_formats",
+ "exa_human",
  "exa_physics",
  "exa_render",
  "exa_world",
@@ -2517,6 +2519,10 @@ dependencies = [
  "exa_ui",
  "exa_world",
 ]
+
+[[package]]
+name = "exa_human"
+version = "0.1.0"
 
 [[package]]
 name = "exa_items"
@@ -2645,6 +2651,7 @@ dependencies = [
  "exa_combat",
  "exa_formats",
  "exa_game",
+ "exa_human",
  "exa_items",
  "exa_physics",
  "exa_render",

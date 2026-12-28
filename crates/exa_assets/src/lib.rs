@@ -9,6 +9,7 @@ pub mod body_skin;
 pub mod cell_floor;
 pub mod content_stream;
 pub mod decomp;
+pub mod face;
 pub mod hair;
 pub mod human_skin;
 pub mod image_format;
